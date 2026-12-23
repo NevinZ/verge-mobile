@@ -16,6 +16,8 @@
 - **自动策略组直接切换节点**：与 Clash Verge Rev 一致，支持在 `URLTest` 和 `Fallback` 组内直接点击固定节点（调用 `PUT /proxies/{group}`），并支持一键「取消固定」（`DELETE /proxies/{group}`）。
 - **多种配置同步方式**：支持本地 YAML 导入、HTTPS URL 导入（如私有 GitHub Gist Raw）、扫码导入以及内置 YAML 关键词搜索编辑器。
 - **自定义连通性检测与分应用绕行**：仪表盘默认探测 Google / GitHub / YouTube / Cloudflare，支持自定义 HTTPS 检测站点与单点重测（基于 `EventListener` 测量 HTTP RTT）；设置中支持按应用分流绕过 VPN。
+- **自定义分流规则与结构化日志**：「更多 → 规则」支持新增/编辑/启用自定义规则并在启动时置顶注入（更新订阅不会被覆盖）；「日志」页自动解析时间与级别色条，支持搜索、暂停滚动与点击复制。
+- **应用内检查与自动更新**：对接 GitHub Releases（含无限流跳转回退与本地缓存复用），发现新版本可一键下载并通过 `FileProvider` 安全安装。
 - **移动端 DNS 优化**：启动时可选自动剔除公司内网 `10.x` / `172.16-31.x` / `192.168.x` 的 `direct-nameserver`，避免出门使用 4G/5G 时解析超时。
 
 ## 目录结构

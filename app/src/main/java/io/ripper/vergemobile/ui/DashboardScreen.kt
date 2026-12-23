@@ -955,11 +955,40 @@ private fun CurrentNodeCascadeCard(
                                 )
                             }
                         }
-                        Text(
-                            text = leafNodeInfo?.type?.ifBlank { leafGroup.type } ?: leafGroup.type,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = leafNodeInfo?.type?.ifBlank { leafGroup.type } ?: leafGroup.type,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            val capTag = when {
+                                leafNodeInfo?.xudp == true -> "XUDP"
+                                leafNodeInfo?.udp == true -> "UDP"
+                                else -> null
+                            }
+                            if (capTag != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = Color.Transparent,
+                                    border = BorderStroke(
+                                        0.6.dp,
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.40f)
+                                    ),
+                                    shadowElevation = 0.dp
+                                ) {
+                                    Text(
+                                        text = capTag,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 0.5.dp),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     DelayBadgePill(
@@ -1424,13 +1453,23 @@ private fun CascadePickerSheet(
                         val isGroup = option in groupByName
                         val badge = if (isGroup) (detectGroupIcon(option) ?: detectRegionBadge(option)) else detectRegionBadge(option)
                         val displayTitle = if (badge != null) "$badge $option" else option
-                        val infoType = groupByName[option]?.type ?: nodes[option]?.type.orEmpty()
+                        val nodeInfo = nodes[option]
+                        val infoType = groupByName[option]?.type ?: nodeInfo?.type.orEmpty()
+                        val capTag = if (!isGroup) {
+                            when {
+                                nodeInfo?.xudp == true -> "XUDP"
+                                nodeInfo?.udp == true -> "UDP"
+                                else -> null
+                            }
+                        } else null
                         val metaText = when {
                             isGroup && infoType.isNotBlank() -> "$infoType · ${groupByName[option]?.all?.size ?: 0}项"
+                            infoType.isNotBlank() && capTag != null -> "$infoType · $capTag"
                             infoType.isNotBlank() -> infoType
+                            capTag != null -> capTag
                             else -> ""
                         }
-                        val delay = nodes[option]?.delayMs
+                        val delay = nodeInfo?.delayMs
                         val tileBg = if (isSelected) {
                             MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.16f else 0.10f)
                                 .compositeOver(MaterialTheme.colorScheme.surface)
@@ -1536,8 +1575,16 @@ private fun CascadePickerSheet(
                         val isGroup = option in groupByName
                         val badge = if (isGroup) (detectGroupIcon(option) ?: detectRegionBadge(option)) else detectRegionBadge(option)
                         val displayTitle = if (badge != null) "$badge $option" else option
-                        val infoType = groupByName[option]?.type ?: nodes[option]?.type.orEmpty()
-                        val delay = nodes[option]?.delayMs
+                        val nodeInfo = nodes[option]
+                        val infoType = groupByName[option]?.type ?: nodeInfo?.type.orEmpty()
+                        val capTag = if (!isGroup) {
+                            when {
+                                nodeInfo?.xudp == true -> "XUDP"
+                                nodeInfo?.udp == true -> "UDP"
+                                else -> null
+                            }
+                        } else null
+                        val delay = nodeInfo?.delayMs
                         val rowBg = if (isSelected) {
                             MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.16f else 0.09f)
                                 .compositeOver(MaterialTheme.colorScheme.surface)
@@ -1604,6 +1651,25 @@ private fun CascadePickerSheet(
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1
                                                 )
+                                            }
+                                            if (capTag != null) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(5.dp),
+                                                    color = Color.Transparent,
+                                                    border = BorderStroke(
+                                                        0.6.dp,
+                                                        MaterialTheme.colorScheme.outlineVariant
+                                                    ),
+                                                    shadowElevation = 0.dp
+                                                ) {
+                                                    Text(
+                                                        text = capTag,
+                                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1
+                                                    )
+                                                }
                                             }
                                             if (isGroup) {
                                                 Text(

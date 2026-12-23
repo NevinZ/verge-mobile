@@ -16,10 +16,11 @@
    - `android:allowBackup="false"`：禁止通过 ADB 备份或云备份导出私密配置文件与凭据。
    - `android:usesCleartextTraffic="false"` 配合 `network_security_config.xml`，仅允许对 `127.0.0.1` / `localhost` 的本地内核控制通信使用明文 HTTP。
    - `VergeVpnService` 设置 `android:exported="false"` 与 `android:permission="android.permission.BIND_VPN_SERVICE"`。
-   - 仅申请必需的最小权限（`INTERNET`、`CAMERA` 仅用于扫描二维码、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_SPECIAL_USE`、`POST_NOTIFICATIONS`），通过 `<queries>` 仅声明 `ACTION_MAIN` + `CATEGORY_LAUNCHER` 用于分应用绕行，不包含 `QUERY_ALL_PACKAGES`、定位、通讯录、外部存储或遥测 SDK。
+   - 仅申请必需的最小权限（`INTERNET`、`CAMERA` 仅用于扫描二维码、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_SPECIAL_USE`、`POST_NOTIFICATIONS`、`REQUEST_INSTALL_PACKAGES` 仅用于从 GitHub Releases 下载并安装应用内更新），通过 `<queries>` 仅声明 `ACTION_MAIN` + `CATEGORY_LAUNCHER` 用于分应用绕行，不包含 `QUERY_ALL_PACKAGES`、定位、通讯录、外部存储或遥测 SDK。
+   - 应用内更新强制校验 `https://` 下载地址并通过 `FileProvider` 仅暴露 `cache/updates/` 目录，拒绝任意外部路径访问。
 
 4. **凭据加密与日志脱敏**
-   - 订阅链接索引、置顶分组与分应用绕行配置使用 `AndroidKeyStore`（`AES/GCM/NoPadding`）加密存储。
+   - 订阅链接索引、置顶分组、自定义分流规则与分应用绕行配置使用 `AndroidKeyStore`（`AES/GCM/NoPadding`）加密存储。
    - `LogRedactor` 对内核输出中的 `password`、`secret`、`token`、`Bearer`、`OwO=`、`sid=` 及 URL Basic Auth 凭据做自动脱敏。
 
 5. **VPN 路由防回环**

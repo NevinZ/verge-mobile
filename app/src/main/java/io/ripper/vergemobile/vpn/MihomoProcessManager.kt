@@ -7,6 +7,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.io.File
 
 class MihomoProcessManager(private val context: Context) {
@@ -112,13 +113,13 @@ class MihomoProcessManager(private val context: Context) {
     }
 
     private fun appendLog(line: String) {
-        val current = _logs.value
-        val next = if (current.size >= MAX_LOG_LINES) {
-            current.drop(current.size - MAX_LOG_LINES + 1) + line
-        } else {
-            current + line
+        _logs.update { current ->
+            if (current.size >= MAX_LOG_LINES) {
+                current.drop(current.size - MAX_LOG_LINES + 1) + line
+            } else {
+                current + line
+            }
         }
-        _logs.value = next
     }
 
     companion object {

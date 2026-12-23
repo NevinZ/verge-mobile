@@ -2,6 +2,23 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范。
 
+## [1.0.1] - 2026-12-23
+
+### Added
+- **自定义分流规则管理**：在「更多 → 规则」中支持新增、编辑、启用/禁用与删除 8 类 Mihomo 规则（`DOMAIN-SUFFIX`、`DOMAIN`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`GEOIP`、`GEOSITE`、`PROCESS-NAME`）；加密存储于本地并在启动时置顶注入，优先级高于订阅规则且更新订阅不会被覆盖。
+- **结构化可读日志页**：自动解析 Mihomo 日志为时间、级别色条与可读正文，适配浅色/深色模式，支持关键词搜索、级别筛选、暂停/继续滚动与一键/单条复制。
+- **GitHub Releases 检查更新与自动更新**：支持启动时自动检查与手动检查更新，优先走本地代理并内置无限流网页跳转回退（避免共享 IP 触发 API `403`）；支持缓存复用与 `FileProvider` 安全安装（安装前自动停止 VPN 释放文件锁）。
+- **节点协议与 `UDP`/`XUDP` 徽章**：代理页卡片、首页「当前节点」横幅及节点选择弹框统一展示协议类型（`AnyTLS` / `Trojan` / `VMess` 等）与 `UDP`/`XUDP` 能力徽章。
+- **主题自适应提示条**：浅色模式提示条跟随 4 套主题强调色，深色模式采用曜石底色高对比提示条。
+
+### Fixed
+- 修复 `evictProbeConnections()` 在主线程关闭 TLS 连接池触发的 `NetworkOnMainThreadException` 闪退。
+- 修复 `Fallback` / `URLTest` 后台自动切换后 UI 不刷新问题（每 6 秒同步 `/proxies` 与 `/providers/proxies`）。
+- 合并订阅源（`proxy-providers`）及 `default` 节点的真实协议类型、延迟与 `udp`/`xudp` 状态。
+- 修复 Android 14+ 快捷开关未授权 VPN 时 `startActivityAndCollapse(Intent)` 崩溃，改用 `PendingIntent`。
+- 修复 VPN 运行时导入/更新远程订阅或 GitHub Gist 未走本地代理的问题（代理优先、失败回退直连）。
+- 统一 `MihomoApiClient` 路径编码（`buildApiUrl`），优化 `MihomoProcessManager` 日志原子更新与未连接时的轮询开销。
+
 ## [1.0.0] - 2026-12-23
 
 首个符合开源发布标准的正式版本。

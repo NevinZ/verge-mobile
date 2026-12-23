@@ -86,6 +86,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.ripper.vergemobile.api.ProxyGroupInfo
 import io.ripper.vergemobile.ui.theme.LocalVergeDarkTheme
 import io.ripper.vergemobile.ui.theme.VergeColors
@@ -581,6 +582,8 @@ fun ProxiesScreen(
                                 CommercialNodeTile(
                                     name = nodeName,
                                     protocol = nodeInfo?.type.orEmpty(),
+                                    udp = nodeInfo?.udp == true,
+                                    xudp = nodeInfo?.xudp == true,
                                     delayMs = nodeInfo?.delayMs,
                                     isTesting = ui.testingNodeName == nodeName,
                                     selected = isSelected,
@@ -837,6 +840,8 @@ fun ProxiesScreen(
 private fun CommercialNodeTile(
     name: String,
     protocol: String,
+    udp: Boolean = false,
+    xudp: Boolean = false,
     delayMs: Int?,
     isTesting: Boolean,
     selected: Boolean,
@@ -915,7 +920,7 @@ private fun CommercialNodeTile(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        ProtocolChip(protocol, selected = selected)
+                        ProtocolChip(protocol, udp = udp, xudp = xudp, selected = selected)
                     }
                 }
                 SignalLatencyIndicator(delayMs = delayMs, isTesting = isTesting)
@@ -966,7 +971,7 @@ private fun CommercialNodeTile(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ProtocolChip(protocol, selected = selected)
+                    ProtocolChip(protocol, udp = udp, xudp = xudp, selected = selected)
                     SignalLatencyIndicator(delayMs = delayMs, isTesting = isTesting)
                 }
             }
@@ -975,24 +980,60 @@ private fun CommercialNodeTile(
 }
 
 @Composable
-private fun ProtocolChip(protocol: String, selected: Boolean = false) {
+private fun ProtocolChip(
+    protocol: String,
+    udp: Boolean = false,
+    xudp: Boolean = false,
+    selected: Boolean = false
+) {
+    val groupTypes = remember { setOf("Selector", "URLTest", "Fallback", "LoadBalance") }
     val chipBg = if (selected) {
         MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
             .compositeOver(MaterialTheme.colorScheme.surface)
     } else {
         MaterialTheme.colorScheme.surfaceVariant
     }
-    Surface(
-        shape = RoundedCornerShape(4.dp),
-        color = chipBg
+    val showCap = protocol !in groupTypes && (xudp || udp)
+    val capLabel = if (xudp) "XUDP" else "UDP"
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Text(
-            text = protocol.ifBlank { "Node" },
-            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-            style = MaterialTheme.typography.bodySmall,
-            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1
-        )
+        Surface(
+            shape = RoundedCornerShape(4.dp),
+            color = chipBg
+        ) {
+            Text(
+                text = protocol.ifBlank { "Node" },
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp),
+                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+        if (showCap) {
+            Surface(
+                shape = RoundedCornerShape(4.dp),
+                color = Color.Transparent,
+                border = BorderStroke(
+                    0.6.dp,
+                    if (selected) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant
+                    }
+                )
+            ) {
+                Text(
+                    text = capLabel,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                    fontWeight = FontWeight.Medium,
+                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+        }
     }
 }
 

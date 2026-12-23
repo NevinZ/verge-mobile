@@ -1,11 +1,15 @@
 package io.ripper.vergemobile.core
 
 import android.content.Context
+import io.ripper.vergemobile.vpn.VergeVpnService
+import io.ripper.vergemobile.vpn.VpnState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -30,6 +34,12 @@ class ProfileRepository(
         .followRedirects(true)
         .followSslRedirects(false)
         .build()
+
+    private val proxyHttpClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 7890)))
+            .build()
+    }
 
     fun listProfiles(): List<ProfileMeta> {
         val raw = storage.getString(KEY_PROFILES_INDEX, "")
@@ -110,13 +120,14 @@ class ProfileRepository(
             .header("User-Agent", "VergeMobile/1.0")
             .get()
             .build()
-        var subInfo: SubscriptionInfo? = null
-        val body = httpClient.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("HTTP ${resp.code} while fetching profile")
+        val (body, subInfo) = if (VergeVpnService.state.value is VpnState.Running) {
+            try {
+                fetchUrl(proxyHttpClient, request)
+            } catch (_: Exception) {
+                fetchUrl(httpClient, request)
             }
-            subInfo = SubscriptionInfo.parseHeader(resp.header("Subscription-Userinfo"))
-            resp.body?.string() ?: throw IllegalStateException("Empty response body")
+        } else {
+            fetchUrl(httpClient, request)
         }
         saveLocalProfile(
             name = name,
@@ -125,6 +136,17 @@ class ProfileRepository(
             existingId = existingId,
             subscriptionInfo = subInfo
         )
+    }
+
+    private fun fetchUrl(client: OkHttpClient, request: Request): Pair<String, SubscriptionInfo?> {
+        return client.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("HTTP ${resp.code} while fetching profile")
+            }
+            val subInfo = SubscriptionInfo.parseHeader(resp.header("Subscription-Userinfo"))
+            val body = resp.body?.string() ?: throw IllegalStateException("Empty response body")
+            body to subInfo
+        }
     }
 
     fun updateProfileYaml(id: String, newYaml: String): ProfileMeta? {

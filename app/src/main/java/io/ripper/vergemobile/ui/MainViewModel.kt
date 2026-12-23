@@ -6,12 +6,18 @@ import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.ripper.vergemobile.BuildConfig
 import io.ripper.vergemobile.api.ConnectionItem
+import io.ripper.vergemobile.api.MihomoApiClient
 import io.ripper.vergemobile.api.ProviderTrafficInfo
+import io.ripper.vergemobile.api.ProxiesSnapshot
 import io.ripper.vergemobile.api.ProxyGroupInfo
 import io.ripper.vergemobile.api.ProxyNodeInfo
 import io.ripper.vergemobile.api.TrafficSample
+import io.ripper.vergemobile.core.AppReleaseInfo
+import io.ripper.vergemobile.core.AppUpdater
 import io.ripper.vergemobile.core.ConfigSanitizer
+import io.ripper.vergemobile.core.CustomRule
 import io.ripper.vergemobile.core.ProfileMeta
 import io.ripper.vergemobile.core.ProfileRepository
 import io.ripper.vergemobile.core.ProfileStats
@@ -33,8 +39,11 @@ import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.WebSocket
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 enum class ThemeMode(val label: String) {
@@ -84,7 +93,15 @@ data class UiState(
     val connectivityTargets: List<ConnectivityTarget> = MainViewModel.DEFAULT_CONNECTIVITY_TARGETS,
     val connectivityResults: Map<String, Int> = emptyMap(),
     val isCheckingConnectivity: Boolean = false,
-    val pinnedGroups: List<String> = emptyList()
+    val pinnedGroups: List<String> = emptyList(),
+    val autoCheckUpdate: Boolean = true,
+    val isCheckingUpdate: Boolean = false,
+    val availableUpdate: AppReleaseInfo? = null,
+    val showUpdateDialog: Boolean = false,
+    val updateDownloadProgress: Int? = null,
+    val downloadedUpdateApkPath: String? = null,
+    val customRules: List<CustomRule> = emptyList(),
+    val rulesDirty: Boolean = false
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -112,7 +129,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
                 .distinct(),
-            connectivityTargets = loadConnectivityTargets(storage)
+            connectivityTargets = loadConnectivityTargets(storage),
+            autoCheckUpdate = storage.getBoolean(KEY_AUTO_CHECK_UPDATE, true),
+            customRules = CustomRule.deserializeList(storage.getString(VergeVpnService.KEY_CUSTOM_RULES, ""))
         )
     )
     val ui: StateFlow<UiState> = _ui.asStateFlow()
@@ -140,11 +159,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         refreshProfiles()
+        if (_ui.value.autoCheckUpdate) {
+            viewModelScope.launch {
+                delay(3000)
+                checkForUpdates(manual = false)
+            }
+        }
         viewModelScope.launch {
             VergeVpnService.state.collect { vpnState ->
                 evictProbeConnections()
                 _ui.value = _ui.value.copy(vpnState = vpnState)
                 if (vpnState is VpnState.Running) {
+                    _ui.value = _ui.value.copy(rulesDirty = false)
                     refreshRuntimeData()
                     attachTrafficSocket()
                     viewModelScope.launch {
@@ -170,6 +196,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
+            var tick = 0
             while (true) {
                 val logs = VergeVpnService.activeProcessManager?.logs?.value ?: emptyList()
                 val api = VergeVpnService.activeApiClient
@@ -182,7 +209,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     emptyList()
                 }
-                _ui.value = _ui.value.copy(logs = logs, connections = conns)
+                val current = _ui.value
+                if (logs != current.logs || conns != current.connections) {
+                    _ui.value = current.copy(logs = logs, connections = conns)
+                }
+
+                if (api == null) {
+                    tick = 0
+                } else {
+                    tick++
+                    if (tick % 3 == 0 && _ui.value.vpnState is VpnState.Running && _ui.value.testingGroupName == null) {
+                        runCatching { fetchMergedProxies(api) }.onSuccess { (snapshot, providerSubs) ->
+                            if (_ui.value.vpnState is VpnState.Running) {
+                                _ui.value = _ui.value.copy(
+                                    groups = snapshot.groups,
+                                    nodes = snapshot.nodes,
+                                    providerSubscriptions = providerSubs
+                                )
+                            }
+                        }
+                    }
+                }
                 delay(2000)
             }
         }
@@ -212,14 +259,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun fetchMergedProxies(api: MihomoApiClient): Pair<ProxiesSnapshot, List<ProviderTrafficInfo>> {
+        val snapshot = api.getProxies()
+        val providersSnap = runCatching { api.getProvidersSnapshot() }.getOrNull()
+        val withProviders = if (providersSnap != null) {
+            MihomoApiClient.mergeNodes(snapshot.nodes, providersSnap.nodes)
+        } else {
+            snapshot.nodes
+        }
+        val prevNodes = _ui.value.nodes
+        val mergedNodes = withProviders.toMutableMap()
+        for ((name, prev) in prevNodes) {
+            val fresh = mergedNodes[name]
+            if (fresh != null && fresh.delayMs == null && prev.delayMs != null) {
+                mergedNodes[name] = fresh.copy(delayMs = prev.delayMs)
+            }
+        }
+        val subs = providersSnap?.subscriptions ?: _ui.value.providerSubscriptions
+        return ProxiesSnapshot(snapshot.groups, mergedNodes) to subs
+    }
+
     fun refreshRuntimeData() {
         val api = VergeVpnService.activeApiClient ?: return
         viewModelScope.launch {
             try {
-                val snapshot = api.getProxies()
+                val (snapshot, providerSubs) = fetchMergedProxies(api)
                 val mode = api.getMode()
                 val ver = api.getVersion()
-                val providerSubs = runCatching { api.getProviderSubscriptions() }.getOrDefault(emptyList())
                 _ui.value = _ui.value.copy(
                     groups = snapshot.groups,
                     nodes = snapshot.nodes,
@@ -252,8 +318,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 api.selectProxy(groupName, proxyName)
                 evictProbeConnections()
-                val snapshot = api.getProxies()
-                _ui.value = _ui.value.copy(groups = snapshot.groups, nodes = snapshot.nodes)
+                val (snapshot, providerSubs) = fetchMergedProxies(api)
+                _ui.value = _ui.value.copy(
+                    groups = snapshot.groups,
+                    nodes = snapshot.nodes,
+                    providerSubscriptions = providerSubs
+                )
             } catch (e: Exception) {
                 setMessage("切换节点失败: ${e.message}")
             }
@@ -266,8 +336,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 api.unfixProxy(groupName)
                 evictProbeConnections()
-                val snapshot = api.getProxies()
-                _ui.value = _ui.value.copy(groups = snapshot.groups, nodes = snapshot.nodes)
+                val (snapshot, providerSubs) = fetchMergedProxies(api)
+                _ui.value = _ui.value.copy(
+                    groups = snapshot.groups,
+                    nodes = snapshot.nodes,
+                    providerSubscriptions = providerSubs
+                )
             } catch (e: Exception) {
                 setMessage("取消固定失败: ${e.message}")
             }
@@ -280,7 +354,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _ui.value = _ui.value.copy(isBusy = true, testingGroupName = groupName)
             try {
                 val delayMap = api.testGroupDelay(groupName)
-                val snapshot = api.getProxies()
+                val (snapshot, providerSubs) = fetchMergedProxies(api)
                 val mergedNodes = snapshot.nodes.toMutableMap()
                 for ((nodeName, delay) in delayMap) {
                     val cleanDelay = if (delay > 0) delay else -1
@@ -311,6 +385,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _ui.value = _ui.value.copy(
                     groups = snapshot.groups,
                     nodes = mergedNodes,
+                    providerSubscriptions = providerSubs,
                     isBusy = false,
                     testingGroupName = null
                 )
@@ -391,8 +466,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _ui.value = _ui.value.copy(isBusy = true, isRefreshingProviders = true)
             try {
                 val (p, r) = api.updateAllProviders()
-                val snapshot = api.getProxies()
-                val providerSubs = runCatching { api.getProviderSubscriptions() }.getOrDefault(emptyList())
+                val (snapshot, providerSubs) = fetchMergedProxies(api)
                 _ui.value = _ui.value.copy(
                     groups = snapshot.groups,
                     nodes = snapshot.nodes,
@@ -572,8 +646,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun evictProbeConnections() {
-        proxyProbeClient.connectionPool.evictAll()
-        directProbeClient.connectionPool.evictAll()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { proxyProbeClient.connectionPool.evictAll() }
+            runCatching { directProbeClient.connectionPool.evictAll() }
+        }
     }
 
     private fun probeUrl(baseClient: OkHttpClient, url: String): Int {
@@ -673,6 +749,167 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.value = _ui.value.copy(pinnedGroups = next)
     }
 
+    fun setAutoCheckUpdate(enabled: Boolean) {
+        storage.putBoolean(KEY_AUTO_CHECK_UPDATE, enabled)
+        _ui.value = _ui.value.copy(autoCheckUpdate = enabled)
+    }
+
+    fun saveCustomRule(
+        existingId: String?,
+        type: String,
+        payload: String,
+        target: String,
+        enabled: Boolean,
+        noResolve: Boolean
+    ): Result<Unit> {
+        val err = CustomRule.validate(type, payload, target)
+        if (err != null) return Result.failure(IllegalArgumentException(err))
+        val cleanType = type.trim()
+        val cleanPayload = payload.trim()
+        val cleanTarget = target.trim()
+        val cleanNoResolve = noResolve && cleanType in CustomRule.IP_TYPES
+        val current = _ui.value.customRules
+        val next = if (existingId == null) {
+            val newRule = CustomRule(
+                id = UUID.randomUUID().toString().take(8),
+                type = cleanType,
+                payload = cleanPayload,
+                target = cleanTarget,
+                enabled = enabled,
+                noResolve = cleanNoResolve
+            )
+            listOf(newRule) + current
+        } else {
+            current.map { r ->
+                if (r.id == existingId) {
+                    r.copy(
+                        type = cleanType,
+                        payload = cleanPayload,
+                        target = cleanTarget,
+                        enabled = enabled,
+                        noResolve = cleanNoResolve
+                    )
+                } else r
+            }
+        }
+        storage.putString(VergeVpnService.KEY_CUSTOM_RULES, CustomRule.serializeList(next))
+        _ui.value = _ui.value.copy(
+            customRules = next,
+            rulesDirty = _ui.value.vpnState is VpnState.Running
+        )
+        return Result.success(Unit)
+    }
+
+    fun toggleCustomRule(id: String, enabled: Boolean) {
+        val next = _ui.value.customRules.map { r ->
+            if (r.id == id) r.copy(enabled = enabled) else r
+        }
+        storage.putString(VergeVpnService.KEY_CUSTOM_RULES, CustomRule.serializeList(next))
+        _ui.value = _ui.value.copy(
+            customRules = next,
+            rulesDirty = _ui.value.vpnState is VpnState.Running
+        )
+    }
+
+    fun deleteCustomRule(id: String) {
+        val next = _ui.value.customRules.filterNot { it.id == id }
+        storage.putString(VergeVpnService.KEY_CUSTOM_RULES, CustomRule.serializeList(next))
+        _ui.value = _ui.value.copy(
+            customRules = next,
+            rulesDirty = _ui.value.vpnState is VpnState.Running
+        )
+    }
+
+    fun checkForUpdates(manual: Boolean) {
+        if (_ui.value.isCheckingUpdate) return
+        _ui.value = _ui.value.copy(isCheckingUpdate = true)
+        viewModelScope.launch {
+            try {
+                val release = AppUpdater.fetchLatestRelease()
+                val hasNewer = AppUpdater.isNewerVersion(release.versionName, BuildConfig.VERSION_NAME)
+                if (hasNewer) {
+                    _ui.value = _ui.value.copy(
+                        isCheckingUpdate = false,
+                        availableUpdate = release,
+                        showUpdateDialog = true
+                    )
+                } else {
+                    _ui.value = _ui.value.copy(
+                        isCheckingUpdate = false,
+                        availableUpdate = null
+                    )
+                    if (manual) {
+                        setMessage("当前已是最新版本 (v${BuildConfig.VERSION_NAME})")
+                    }
+                }
+            } catch (e: Exception) {
+                _ui.value = _ui.value.copy(isCheckingUpdate = false)
+                if (manual) {
+                    setMessage("检查更新失败: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun openUpdateDialog() {
+        if (_ui.value.availableUpdate != null) {
+            _ui.value = _ui.value.copy(showUpdateDialog = true)
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _ui.value = _ui.value.copy(showUpdateDialog = false)
+    }
+
+    fun downloadAndPrepareUpdate(onReadyToInstall: (File) -> Unit) {
+        val release = _ui.value.availableUpdate ?: return
+        if (_ui.value.updateDownloadProgress != null) return
+
+        val cachedPath = _ui.value.downloadedUpdateApkPath
+        val expectedName = (release.apkFileName ?: "VergeMobile-${release.tagName}.apk")
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val cachedFile = cachedPath?.let { File(it) }
+        if (cachedFile != null && cachedFile.exists() && cachedFile.length() > 0L &&
+            (cachedFile.name == expectedName || cachedFile.name.contains(release.tagName, ignoreCase = true))
+        ) {
+            _ui.value = _ui.value.copy(showUpdateDialog = false)
+            viewModelScope.launch {
+                if (_ui.value.vpnState is VpnState.Running) {
+                    stopVpn()
+                    delay(400)
+                }
+                withContext(Dispatchers.Main) {
+                    onReadyToInstall(cachedFile)
+                }
+            }
+            return
+        }
+
+        _ui.value = _ui.value.copy(updateDownloadProgress = 0)
+        viewModelScope.launch {
+            try {
+                val apkFile = AppUpdater.downloadApk(getApplication(), release) { progress ->
+                    _ui.value = _ui.value.copy(updateDownloadProgress = progress)
+                }
+                _ui.value = _ui.value.copy(
+                    updateDownloadProgress = null,
+                    downloadedUpdateApkPath = apkFile.absolutePath,
+                    showUpdateDialog = false
+                )
+                if (_ui.value.vpnState is VpnState.Running) {
+                    stopVpn()
+                    delay(400)
+                }
+                withContext(Dispatchers.Main) {
+                    onReadyToInstall(apkFile)
+                }
+            } catch (e: Exception) {
+                _ui.value = _ui.value.copy(updateDownloadProgress = null)
+                setMessage("下载更新失败: ${e.message}")
+            }
+        }
+    }
+
     fun clearMessage() {
         _ui.value = _ui.value.copy(statusMessage = null)
     }
@@ -739,6 +976,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val KEY_ACCENT_PALETTE = "accent_palette"
         private const val KEY_PINNED_GROUPS = "pinned_groups"
         private const val KEY_CONNECTIVITY_TARGETS = "connectivity_targets"
+        private const val KEY_AUTO_CHECK_UPDATE = "auto_check_update"
 
         val DEFAULT_CONNECTIVITY_TARGETS = listOf(
             ConnectivityTarget("Google", "https://www.google.com/generate_204"),

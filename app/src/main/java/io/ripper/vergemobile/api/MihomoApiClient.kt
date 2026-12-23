@@ -14,7 +14,6 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 data class ProxyGroupInfo(
@@ -32,7 +31,9 @@ data class ProxyGroupInfo(
 data class ProxyNodeInfo(
     val name: String,
     val type: String,
-    val delayMs: Int? = null
+    val delayMs: Int? = null,
+    val udp: Boolean = false,
+    val xudp: Boolean = false
 )
 
 data class ProxiesSnapshot(
@@ -61,6 +62,11 @@ data class ProviderTrafficInfo(
     val subscription: SubscriptionInfo
 )
 
+data class ProvidersSnapshot(
+    val subscriptions: List<ProviderTrafficInfo>,
+    val nodes: Map<String, ProxyNodeInfo>
+)
+
 class MihomoApiClient(
     private val port: Int,
     private val secret: String
@@ -78,6 +84,12 @@ class MihomoApiClient(
     private fun authRequest(path: String): Request.Builder {
         return Request.Builder()
             .url("$baseUrl$path")
+            .header("Authorization", "Bearer $secret")
+    }
+
+    private fun authRequest(url: HttpUrl): Request.Builder {
+        return Request.Builder()
+            .url(url)
             .header("Authorization", "Bearer $secret")
     }
 
@@ -126,9 +138,9 @@ class MihomoApiClient(
     }
 
     suspend fun selectProxy(groupName: String, proxyName: String) = withContext(Dispatchers.IO) {
-        val encoded = urlEncode(groupName)
+        val url = buildApiUrl("proxies", groupName)
         val payload = JSONObject().put("name", proxyName).toString().toRequestBody(jsonMediaType)
-        client.newCall(authRequest("/proxies/$encoded").put(payload).build()).execute().use { resp ->
+        client.newCall(authRequest(url).put(payload).build()).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IllegalStateException("Failed to select '$proxyName' in '$groupName': HTTP ${resp.code}")
             }
@@ -136,8 +148,8 @@ class MihomoApiClient(
     }
 
     suspend fun unfixProxy(groupName: String) = withContext(Dispatchers.IO) {
-        val encoded = urlEncode(groupName)
-        client.newCall(authRequest("/proxies/$encoded").delete().build()).execute().use { resp ->
+        val url = buildApiUrl("proxies", groupName)
+        client.newCall(authRequest(url).delete().build()).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IllegalStateException("Failed to unfix '$groupName': HTTP ${resp.code}")
             }
@@ -281,19 +293,25 @@ class MihomoApiClient(
     }
 
     suspend fun closeConnection(id: String) = withContext(Dispatchers.IO) {
-        client.newCall(authRequest("/connections/${urlEncode(id)}").delete().build()).execute().close()
+        client.newCall(authRequest(buildApiUrl("connections", id)).delete().build()).execute().close()
     }
 
     suspend fun closeAllConnections() = withContext(Dispatchers.IO) {
         client.newCall(authRequest("/connections").delete().build()).execute().close()
     }
 
-    suspend fun getProviderSubscriptions(): List<ProviderTrafficInfo> = withContext(Dispatchers.IO) {
+    suspend fun getProvidersSnapshot(): ProvidersSnapshot = withContext(Dispatchers.IO) {
         client.newCall(authRequest("/providers/proxies").get().build()).execute().use { resp ->
-            if (!resp.isSuccessful) return@use emptyList()
-            parseProviderSubscriptions(resp.body?.string().orEmpty())
+            if (!resp.isSuccessful) return@use ProvidersSnapshot(emptyList(), emptyMap())
+            val body = resp.body?.string().orEmpty()
+            ProvidersSnapshot(
+                subscriptions = parseProviderSubscriptions(body),
+                nodes = parseProviderNodes(body)
+            )
         }
     }
+
+    suspend fun getProviderSubscriptions(): List<ProviderTrafficInfo> = getProvidersSnapshot().subscriptions
 
     suspend fun updateAllProviders(): Pair<Int, Int> = withContext(Dispatchers.IO) {
         var proxyUpdated = 0
@@ -304,7 +322,7 @@ class MihomoApiClient(
                 providers?.keys()?.forEach { name ->
                     if (name != "default") {
                         client.newCall(
-                            authRequest("/providers/proxies/${urlEncode(name)}")
+                            authRequest(buildApiUrl("providers", "proxies", name))
                                 .put("".toRequestBody(null))
                                 .build()
                         ).execute().close()
@@ -318,7 +336,7 @@ class MihomoApiClient(
                 val providers = JSONObject(resp.body?.string().orEmpty()).optJSONObject("providers")
                 providers?.keys()?.forEach { name ->
                     client.newCall(
-                        authRequest("/providers/rules/${urlEncode(name)}")
+                        authRequest(buildApiUrl("providers", "rules", name))
                             .put("".toRequestBody(null))
                             .build()
                     ).execute().close()
@@ -351,10 +369,6 @@ class MihomoApiClient(
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             }
         })
-    }
-
-    private fun urlEncode(value: String): String {
-        return URLEncoder.encode(value, "UTF-8").replace("+", "%20")
     }
 
     companion object {
@@ -398,6 +412,95 @@ class MihomoApiClient(
             return result.sortedBy { it.name.lowercase() }
         }
 
+        fun parseProviderNodes(jsonBody: String): Map<String, ProxyNodeInfo> {
+            val root = try {
+                JSONObject(jsonBody)
+            } catch (_: Exception) {
+                return emptyMap()
+            }
+            val providers = root.optJSONObject("providers") ?: return emptyMap()
+            val result = linkedMapOf<String, ProxyNodeInfo>()
+            val keys = providers.keys()
+            while (keys.hasNext()) {
+                val providerName = keys.next()
+                val obj = providers.optJSONObject(providerName) ?: continue
+                val proxies = obj.optJSONArray("proxies") ?: continue
+                for (i in 0 until proxies.length()) {
+                    val p = proxies.optJSONObject(i) ?: continue
+                    val name = p.optString("name")
+                    if (name.isBlank()) continue
+                    val type = p.optString("type").ifBlank { "" }
+                    val udp = p.optBoolean("udp", false)
+                    val xudp = p.optBoolean("xudp", false)
+                    val history = p.optJSONArray("history")
+                    val lastDelay = if (history != null && history.length() > 0) {
+                        val d = history.getJSONObject(history.length() - 1).optInt("delay", -1)
+                        if (d > 0) d else -1
+                    } else {
+                        null
+                    }
+                    val existing = result[name]
+                    if (existing == null) {
+                        result[name] = ProxyNodeInfo(
+                            name = name,
+                            type = type,
+                            delayMs = lastDelay,
+                            udp = udp,
+                            xudp = xudp
+                        )
+                    } else {
+                        val bestType = if (existing.type.isNotBlank() && existing.type != "Node") {
+                            existing.type
+                        } else {
+                            type.ifBlank { existing.type }
+                        }
+                        val bestDelay = when {
+                            existing.delayMs != null && existing.delayMs > 0 -> existing.delayMs
+                            lastDelay != null && lastDelay > 0 -> lastDelay
+                            else -> existing.delayMs ?: lastDelay
+                        }
+                        result[name] = ProxyNodeInfo(
+                            name = name,
+                            type = bestType,
+                            delayMs = bestDelay,
+                            udp = existing.udp || udp,
+                            xudp = existing.xudp || xudp
+                        )
+                    }
+                }
+            }
+            return result
+        }
+
+        fun mergeNodes(
+            base: Map<String, ProxyNodeInfo>,
+            extra: Map<String, ProxyNodeInfo>
+        ): Map<String, ProxyNodeInfo> {
+            if (extra.isEmpty()) return base
+            val merged = base.toMutableMap()
+            for ((name, extraInfo) in extra) {
+                val existing = merged[name]
+                if (existing == null) {
+                    merged[name] = extraInfo
+                } else {
+                    val bestType = if (existing.type.isNotBlank() && existing.type != "Node") {
+                        existing.type
+                    } else {
+                        extraInfo.type.ifBlank { existing.type }
+                    }
+                    val bestDelay = existing.delayMs ?: extraInfo.delayMs
+                    merged[name] = ProxyNodeInfo(
+                        name = name,
+                        type = bestType,
+                        delayMs = bestDelay,
+                        udp = existing.udp || extraInfo.udp,
+                        xudp = existing.xudp || extraInfo.xudp
+                    )
+                }
+            }
+            return merged
+        }
+
         fun parseProxiesSnapshot(jsonBody: String): ProxiesSnapshot {
             val root = JSONObject(jsonBody)
             val proxiesObj = root.optJSONObject("proxies") ?: return ProxiesSnapshot(emptyList(), emptyMap())
@@ -410,6 +513,8 @@ class MihomoApiClient(
                 val name = keys.next()
                 val obj = proxiesObj.optJSONObject(name) ?: continue
                 val type = obj.optString("type")
+                val udp = obj.optBoolean("udp", false)
+                val xudp = obj.optBoolean("xudp", false)
                 val history = obj.optJSONArray("history")
                 val lastDelay = if (history != null && history.length() > 0) {
                     val d = history.getJSONObject(history.length() - 1).optInt("delay", -1)
@@ -417,7 +522,13 @@ class MihomoApiClient(
                 } else {
                     null
                 }
-                nodes[name] = ProxyNodeInfo(name = name, type = type, delayMs = lastDelay)
+                nodes[name] = ProxyNodeInfo(
+                    name = name,
+                    type = type,
+                    delayMs = lastDelay,
+                    udp = udp,
+                    xudp = xudp
+                )
 
                 if (type in GROUP_TYPES && name != "GLOBAL") {
                     val allArr = obj.optJSONArray("all") ?: JSONArray()

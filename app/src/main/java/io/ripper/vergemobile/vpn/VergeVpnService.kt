@@ -13,6 +13,7 @@ import io.ripper.vergemobile.MainActivity
 import io.ripper.vergemobile.R
 import io.ripper.vergemobile.api.MihomoApiClient
 import io.ripper.vergemobile.core.ConfigSanitizer
+import io.ripper.vergemobile.core.CustomRule
 import io.ripper.vergemobile.core.ProfileRepository
 import io.ripper.vergemobile.core.SanitizeOptions
 import io.ripper.vergemobile.core.SecureStorage
@@ -97,6 +98,9 @@ class VergeVpnService : VpnService() {
                 ?: throw IllegalStateException("无法读取配置文件")
 
             val stripPrivateDns = storage.getBoolean(KEY_STRIP_PRIVATE_DNS, true)
+            val customRules = CustomRule.deserializeList(storage.getString(KEY_CUSTOM_RULES, ""))
+                .filter { it.enabled }
+                .map { it.toMihomoRuleString() }
             val sessionSecret = generateRandomSecretHex()
 
             val sanitizedYaml = ConfigSanitizer.sanitize(
@@ -107,7 +111,8 @@ class VergeVpnService : VpnService() {
                     dnsPort = DNS_PORT,
                     sessionSecret = sessionSecret,
                     stripPrivateDns = stripPrivateDns,
-                    convertAutoGroupsToSelect = false
+                    convertAutoGroupsToSelect = false,
+                    prependRules = customRules
                 )
             )
 
@@ -235,6 +240,7 @@ class VergeVpnService : VpnService() {
         const val ACTION_STOP = "io.ripper.vergemobile.STOP_VPN"
         const val KEY_STRIP_PRIVATE_DNS = "strip_private_dns"
         const val KEY_BYPASSED_PACKAGES = "bypassed_packages"
+        const val KEY_CUSTOM_RULES = "custom_rules"
 
         private const val API_PORT = 19097
         private const val PROXY_PORT = 7890

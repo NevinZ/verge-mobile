@@ -104,4 +104,77 @@ class MihomoApiParsingTest {
         assertEquals(300L, list[0].subscription.usedBytes)
         assertEquals(1000L, list[0].subscription.totalBytes)
     }
+
+    @Test
+    fun parsesAndMergesProviderNodesMetadata() {
+        val providersJson = """
+            {
+              "providers": {
+                "default": {
+                  "proxies": [{"name": "InlineDirect", "type": "Direct", "udp": true}]
+                },
+                "MixProvider": {
+                  "proxies": [
+                    {
+                      "name": "JP-AnyTLS-01",
+                      "type": "AnyTLS",
+                      "udp": true,
+                      "xudp": false,
+                      "history": [{"delay": 112}]
+                    },
+                    {
+                      "name": "US-Trojan-01",
+                      "type": "Trojan",
+                      "udp": true,
+                      "xudp": true,
+                      "history": [{"delay": 0}]
+                    },
+                    {
+                      "name": "HK-NoHistory",
+                      "type": "Shadowsocks",
+                      "history": []
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val providerNodes = MihomoApiClient.parseProviderNodes(providersJson)
+        assertEquals(4, providerNodes.size)
+        assertEquals("Direct", providerNodes["InlineDirect"]?.type)
+        assertTrue(providerNodes["InlineDirect"]?.udp == true)
+        assertEquals("AnyTLS", providerNodes["JP-AnyTLS-01"]?.type)
+        assertEquals(112, providerNodes["JP-AnyTLS-01"]?.delayMs)
+        assertTrue(providerNodes["JP-AnyTLS-01"]?.udp == true)
+        assertEquals("Trojan", providerNodes["US-Trojan-01"]?.type)
+        assertEquals(-1, providerNodes["US-Trojan-01"]?.delayMs)
+        assertTrue(providerNodes["US-Trojan-01"]?.xudp == true)
+        assertEquals("Shadowsocks", providerNodes["HK-NoHistory"]?.type)
+        assertNull(providerNodes["HK-NoHistory"]?.delayMs)
+
+        val base = mapOf(
+            "US-Trojan-01" to io.ripper.vergemobile.api.ProxyNodeInfo(
+                name = "US-Trojan-01",
+                type = "Node",
+                delayMs = 240,
+                udp = false,
+                xudp = false
+            ),
+            "ExistingGroup" to io.ripper.vergemobile.api.ProxyNodeInfo(
+                name = "ExistingGroup",
+                type = "Fallback",
+                delayMs = null
+            )
+        )
+        val merged = MihomoApiClient.mergeNodes(base, providerNodes)
+        assertEquals(5, merged.size)
+        assertEquals("AnyTLS", merged["JP-AnyTLS-01"]?.type)
+        assertEquals(112, merged["JP-AnyTLS-01"]?.delayMs)
+        assertEquals("Trojan", merged["US-Trojan-01"]?.type)
+        assertEquals(240, merged["US-Trojan-01"]?.delayMs)
+        assertTrue(merged["US-Trojan-01"]?.udp == true)
+        assertTrue(merged["US-Trojan-01"]?.xudp == true)
+        assertEquals("Fallback", merged["ExistingGroup"]?.type)
+    }
 }

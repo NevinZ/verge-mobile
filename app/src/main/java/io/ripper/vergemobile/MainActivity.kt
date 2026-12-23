@@ -5,10 +5,13 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -36,7 +39,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Folder
@@ -46,14 +51,19 @@ import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -73,8 +83,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import java.io.File
 import io.ripper.vergemobile.ui.DashboardScreen
 import io.ripper.vergemobile.ui.MainViewModel
 import io.ripper.vergemobile.ui.MoreScreen
@@ -243,7 +255,29 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 },
-            snackbarHost = { SnackbarHost(snackbarHostState) },
+            snackbarHost = {
+                SnackbarHost(hostState = snackbarHostState) { data ->
+                    Snackbar(
+                        snackbarData = data,
+                        shape = RoundedCornerShape(14.dp),
+                        containerColor = if (isDark) {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        contentColor = if (isDark) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onPrimary
+                        },
+                        actionColor = if (isDark) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onPrimary
+                        }
+                    )
+                }
+            },
             bottomBar = {
                 Box(
                     modifier = Modifier
@@ -356,11 +390,11 @@ class MainActivity : ComponentActivity() {
                                 currentTab = 3
                             },
                             onNavigateToLogs = {
-                                moreSection = 1
+                                moreSection = 2
                                 currentTab = 3
                             },
                             onNavigateToSettings = {
-                                moreSection = 2
+                                moreSection = 3
                                 currentTab = 3
                             }
                         )
@@ -412,13 +446,114 @@ class MainActivity : ComponentActivity() {
                             onToggleBypassedApp = viewModel::toggleBypassedPackage,
                             onClearBypassedApps = viewModel::clearBypassedPackages,
                             onSetThemeMode = viewModel::setThemeMode,
-                            onSetAccentPalette = viewModel::setAccentPalette
+                            onSetAccentPalette = viewModel::setAccentPalette,
+                            onSetAutoCheckUpdate = viewModel::setAutoCheckUpdate,
+                            onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
+                            onOpenUpdateDialog = viewModel::openUpdateDialog,
+                            onSaveRule = viewModel::saveCustomRule,
+                            onToggleRule = viewModel::toggleCustomRule,
+                            onDeleteRule = viewModel::deleteCustomRule,
+                            onApplyRules = viewModel::restartVpn
                         )
                     }
                 }
             }
         }
         }
+
+        val release = ui.availableUpdate
+        if (ui.showUpdateDialog && release != null) {
+            val progress = ui.updateDownloadProgress
+            val sizeText = if (release.apkSizeBytes > 0L) {
+                String.format("%.1f MB", release.apkSizeBytes / (1024.0 * 1024.0))
+            } else {
+                ""
+            }
+            AlertDialog(
+                onDismissRequest = { if (progress == null) viewModel.dismissUpdateDialog() },
+                title = {
+                    Text(text = "发现新版本 v${release.versionName}", fontWeight = FontWeight.Bold)
+                },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (sizeText.isNotEmpty()) {
+                            Text(
+                                text = "安装包大小：$sizeText",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            text = release.releaseNotes,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        if (progress != null) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                LinearProgressIndicator(
+                                    progress = { (progress / 100f).coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    text = "正在下载安装包… $progress%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = progress == null,
+                        onClick = {
+                            if (release.apkDownloadUrl != null) {
+                                viewModel.downloadAndPrepareUpdate { apkFile ->
+                                    installApkFile(apkFile)
+                                }
+                            } else {
+                                viewModel.dismissUpdateDialog()
+                                runCatching {
+                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.htmlUrl)))
+                                }
+                            }
+                        }
+                    ) {
+                        Text(if (release.apkDownloadUrl != null) "立即更新" else "前往下载")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        enabled = progress == null,
+                        onClick = viewModel::dismissUpdateDialog
+                    ) {
+                        Text("稍后")
+                    }
+                }
+            )
+        }
+    }
+
+    private fun installApkFile(apkFile: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(this, "请先允许安装未知来源应用，授权后再次点击安装", Toast.LENGTH_LONG).show()
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+            return
+        }
+        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", apkFile)
+        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(installIntent)
     }
 
     private fun queryDisplayName(uri: android.net.Uri): String? {

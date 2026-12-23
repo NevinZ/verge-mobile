@@ -39,7 +39,14 @@ fun MoreScreen(
     onToggleBypassedApp: (String) -> Unit,
     onClearBypassedApps: () -> Unit = {},
     onSetThemeMode: (ThemeMode) -> Unit = {},
-    onSetAccentPalette: (AccentPalette) -> Unit = {}
+    onSetAccentPalette: (AccentPalette) -> Unit = {},
+    onSetAutoCheckUpdate: (Boolean) -> Unit = {},
+    onCheckForUpdates: () -> Unit = {},
+    onOpenUpdateDialog: () -> Unit = {},
+    onSaveRule: (String?, String, String, String, Boolean, Boolean) -> Result<Unit> = { _, _, _, _, _, _ -> Result.success(Unit) },
+    onToggleRule: (String, Boolean) -> Unit = { _, _ -> },
+    onDeleteRule: (String) -> Unit = {},
+    onApplyRules: () -> Unit = {}
 ) {
     val isDark = LocalVergeDarkTheme.current
     Column(modifier = Modifier.fillMaxSize()) {
@@ -66,15 +73,21 @@ fun MoreScreen(
             )
             MoreSegment(
                 modifier = Modifier.weight(1f),
-                title = "日志",
+                title = "规则",
                 selected = section == 1,
                 onClick = { onSelectSection(1) }
             )
             MoreSegment(
                 modifier = Modifier.weight(1f),
-                title = "设置",
+                title = "日志",
                 selected = section == 2,
                 onClick = { onSelectSection(2) }
+            )
+            MoreSegment(
+                modifier = Modifier.weight(1f),
+                title = "设置",
+                selected = section == 3,
+                onClick = { onSelectSection(3) }
             )
         }
 
@@ -85,7 +98,14 @@ fun MoreScreen(
                     onCloseConnection = onCloseConnection,
                     onCloseAllConnections = onCloseAllConnections
                 )
-                1 -> LogsTabContent(
+                1 -> RulesTabContent(
+                    ui = ui,
+                    onSaveRule = onSaveRule,
+                    onToggleRule = onToggleRule,
+                    onDeleteRule = onDeleteRule,
+                    onApplyRules = onApplyRules
+                )
+                2 -> LogsTabContent(
                     ui = ui,
                     onClearLogs = onClearLogs
                 )
@@ -96,7 +116,10 @@ fun MoreScreen(
                     onToggleBypassedApp = onToggleBypassedApp,
                     onClearBypassedApps = onClearBypassedApps,
                     onSetThemeMode = onSetThemeMode,
-                    onSetAccentPalette = onSetAccentPalette
+                    onSetAccentPalette = onSetAccentPalette,
+                    onSetAutoCheckUpdate = onSetAutoCheckUpdate,
+                    onCheckForUpdates = onCheckForUpdates,
+                    onOpenUpdateDialog = onOpenUpdateDialog
                 )
             }
         }

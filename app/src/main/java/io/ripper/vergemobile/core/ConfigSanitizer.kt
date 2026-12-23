@@ -18,7 +18,8 @@ data class SanitizeOptions(
     val dnsPort: Int = 1053,
     val sessionSecret: String,
     val stripPrivateDns: Boolean = true,
-    val convertAutoGroupsToSelect: Boolean = false
+    val convertAutoGroupsToSelect: Boolean = false,
+    val prependRules: List<String> = emptyList()
 )
 
 object ConfigSanitizer {
@@ -114,6 +115,15 @@ object ConfigSanitizer {
                     group["type"] = "select"
                 }
             }
+        }
+
+        // 8. Prepend enabled custom routing rules at highest priority
+        val cleanPrepend = options.prependRules.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleanPrepend.isNotEmpty()) {
+            val existingRules = (root["rules"] as? List<*>)
+                ?.mapNotNull { it?.toString() }
+                .orEmpty()
+            root["rules"] = (cleanPrepend + existingRules).toMutableList()
         }
 
         val dumperOptions = DumperOptions().apply {
