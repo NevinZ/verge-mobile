@@ -1,0 +1,451 @@
+package io.ripper.vergemobile.api
+
+import io.ripper.vergemobile.core.SubscriptionInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+data class ProxyGroupInfo(
+    val name: String,
+    val type: String,
+    val now: String,
+    val fixed: String?,
+    val all: List<String>,
+    val icon: String? = null
+) {
+    val isManualOrPinnable: Boolean
+        get() = type == "Selector" || type == "URLTest" || type == "Fallback"
+}
+
+data class ProxyNodeInfo(
+    val name: String,
+    val type: String,
+    val delayMs: Int? = null
+)
+
+data class ProxiesSnapshot(
+    val groups: List<ProxyGroupInfo>,
+    val nodes: Map<String, ProxyNodeInfo>
+)
+
+data class TrafficSample(
+    val upBytesPerSec: Long,
+    val downBytesPerSec: Long
+)
+
+data class ConnectionItem(
+    val id: String,
+    val host: String,
+    val network: String,
+    val rule: String,
+    val chains: List<String>,
+    val uploadBytes: Long,
+    val downloadBytes: Long
+)
+
+data class ProviderTrafficInfo(
+    val name: String,
+    val nodeCount: Int,
+    val subscription: SubscriptionInfo
+)
+
+class MihomoApiClient(
+    private val port: Int,
+    private val secret: String
+) {
+    private val baseUrl = "http://127.0.0.1:$port"
+    private val wsBaseUrl = "ws://127.0.0.1:$port"
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .build()
+
+    private fun authRequest(path: String): Request.Builder {
+        return Request.Builder()
+            .url("$baseUrl$path")
+            .header("Authorization", "Bearer $secret")
+    }
+
+    private fun buildApiUrl(
+        vararg pathSegments: String,
+        queryParams: Map<String, String> = emptyMap()
+    ): HttpUrl {
+        val builder = baseUrl.toHttpUrl().newBuilder()
+        for (segment in pathSegments) {
+            builder.addPathSegment(segment)
+        }
+        for ((k, v) in queryParams) {
+            builder.addQueryParameter(k, v)
+        }
+        return builder.build()
+    }
+
+    suspend fun getVersion(): String = withContext(Dispatchers.IO) {
+        client.newCall(authRequest("/version").get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+            val body = resp.body?.string().orEmpty()
+            JSONObject(body).optString("version", "unknown")
+        }
+    }
+
+    suspend fun getMode(): String = withContext(Dispatchers.IO) {
+        client.newCall(authRequest("/configs").get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+            val body = resp.body?.string().orEmpty()
+            JSONObject(body).optString("mode", "rule")
+        }
+    }
+
+    suspend fun patchMode(mode: String) = withContext(Dispatchers.IO) {
+        val payload = JSONObject().put("mode", mode).toString().toRequestBody(jsonMediaType)
+        client.newCall(authRequest("/configs").patch(payload).build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Failed to switch mode: HTTP ${resp.code}")
+        }
+    }
+
+    suspend fun getProxies(): ProxiesSnapshot = withContext(Dispatchers.IO) {
+        client.newCall(authRequest("/proxies").get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+            parseProxiesSnapshot(resp.body?.string().orEmpty())
+        }
+    }
+
+    suspend fun selectProxy(groupName: String, proxyName: String) = withContext(Dispatchers.IO) {
+        val encoded = urlEncode(groupName)
+        val payload = JSONObject().put("name", proxyName).toString().toRequestBody(jsonMediaType)
+        client.newCall(authRequest("/proxies/$encoded").put(payload).build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Failed to select '$proxyName' in '$groupName': HTTP ${resp.code}")
+            }
+        }
+    }
+
+    suspend fun unfixProxy(groupName: String) = withContext(Dispatchers.IO) {
+        val encoded = urlEncode(groupName)
+        client.newCall(authRequest("/proxies/$encoded").delete().build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Failed to unfix '$groupName': HTTP ${resp.code}")
+            }
+        }
+    }
+
+    suspend fun testProxyDelay(
+        proxyName: String,
+        testUrl: String = DEFAULT_DELAY_TEST_URL,
+        timeoutMs: Int = 5000
+    ): Int = withContext(Dispatchers.IO) {
+        val (primaryCode, primaryDelay) = executeProxyDelay(proxyName, testUrl, timeoutMs)
+        if (primaryDelay > 0) return@withContext primaryDelay
+        if (primaryCode != 404 && testUrl != FALLBACK_DELAY_TEST_URL) {
+            val (_, fallbackDelay) = executeProxyDelay(proxyName, FALLBACK_DELAY_TEST_URL, 5000)
+            if (fallbackDelay > 0) return@withContext fallbackDelay
+        }
+        -1
+    }
+
+    private fun executeProxyDelay(
+        proxyName: String,
+        testUrl: String,
+        timeoutMs: Int
+    ): Pair<Int, Int> {
+        val url = buildApiUrl(
+            "proxies",
+            proxyName,
+            "delay",
+            queryParams = mapOf("url" to testUrl, "timeout" to timeoutMs.toString())
+        )
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $secret")
+            .get()
+            .build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return resp.code to -1
+                val obj = JSONObject(resp.body?.string().orEmpty())
+                val d = obj.optInt("delay", -1)
+                resp.code to if (d > 0) d else -1
+            }
+        } catch (_: Exception) {
+            0 to -1
+        }
+    }
+
+    suspend fun testGroupDelay(
+        groupName: String,
+        testUrl: String = DEFAULT_DELAY_TEST_URL,
+        timeoutMs: Int = 5000
+    ): Map<String, Int> = withContext(Dispatchers.IO) {
+        val groupClient = client.newBuilder()
+            .readTimeout(45, TimeUnit.SECONDS)
+            .build()
+        val (primaryCode, primaryMap) = executeGroupDelay(groupClient, groupName, testUrl, timeoutMs)
+        if (primaryMap.isNotEmpty() && primaryMap.values.any { it > 0 }) {
+            return@withContext primaryMap
+        }
+        if (primaryCode != 404 && testUrl != FALLBACK_DELAY_TEST_URL &&
+            (primaryMap.isEmpty() || primaryCode >= 500 || primaryCode == 0)
+        ) {
+            val (fallbackCode, fallbackMap) = executeGroupDelay(groupClient, groupName, FALLBACK_DELAY_TEST_URL, 5000)
+            if (fallbackMap.isNotEmpty()) {
+                return@withContext fallbackMap
+            }
+            if (fallbackCode !in 200..299 && fallbackCode != 0 && primaryCode !in 200..299) {
+                throw IllegalStateException("测速接口返回 HTTP $fallbackCode")
+            }
+        } else if (primaryCode !in 200..299) {
+            val msg = if (primaryCode == 0) "测速请求超时" else "测速接口返回 HTTP $primaryCode"
+            throw IllegalStateException(msg)
+        }
+        primaryMap
+    }
+
+    private fun executeGroupDelay(
+        groupClient: OkHttpClient,
+        groupName: String,
+        testUrl: String,
+        timeoutMs: Int
+    ): Pair<Int, Map<String, Int>> {
+        val url = buildApiUrl(
+            "group",
+            groupName,
+            "delay",
+            queryParams = mapOf("url" to testUrl, "timeout" to timeoutMs.toString())
+        )
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $secret")
+            .get()
+            .build()
+        return try {
+            groupClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return resp.code to emptyMap()
+                }
+                val obj = JSONObject(resp.body?.string().orEmpty())
+                val out = linkedMapOf<String, Int>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    out[k] = obj.optInt(k, -1)
+                }
+                resp.code to out
+            }
+        } catch (_: Exception) {
+            0 to emptyMap()
+        }
+    }
+
+    suspend fun getConnections(): List<ConnectionItem> = withContext(Dispatchers.IO) {
+        client.newCall(authRequest("/connections").get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) return@use emptyList()
+            val root = JSONObject(resp.body?.string().orEmpty())
+            val arr = root.optJSONArray("connections") ?: JSONArray()
+            val list = ArrayList<ConnectionItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val item = arr.getJSONObject(i)
+                val meta = item.optJSONObject("metadata") ?: JSONObject()
+                val host = meta.optString("host").ifBlank { meta.optString("destinationIP", "unknown") }
+                val port = meta.optString("destinationPort")
+                val chainsArr = item.optJSONArray("chains") ?: JSONArray()
+                val chains = (0 until chainsArr.length()).map { chainsArr.optString(it) }
+                list.add(
+                    ConnectionItem(
+                        id = item.optString("id"),
+                        host = if (port.isNotBlank()) "$host:$port" else host,
+                        network = meta.optString("network", "tcp"),
+                        rule = item.optString("rule", ""),
+                        chains = chains,
+                        uploadBytes = item.optLong("upload", 0L),
+                        downloadBytes = item.optLong("download", 0L)
+                    )
+                )
+            }
+            list
+        }
+    }
+
+    suspend fun closeConnection(id: String) = withContext(Dispatchers.IO) {
+        client.newCall(authRequest("/connections/${urlEncode(id)}").delete().build()).execute().close()
+    }
+
+    suspend fun closeAllConnections() = withContext(Dispatchers.IO) {
+        client.newCall(authRequest("/connections").delete().build()).execute().close()
+    }
+
+    suspend fun getProviderSubscriptions(): List<ProviderTrafficInfo> = withContext(Dispatchers.IO) {
+        client.newCall(authRequest("/providers/proxies").get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) return@use emptyList()
+            parseProviderSubscriptions(resp.body?.string().orEmpty())
+        }
+    }
+
+    suspend fun updateAllProviders(): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        var proxyUpdated = 0
+        var ruleUpdated = 0
+        client.newCall(authRequest("/providers/proxies").get().build()).execute().use { resp ->
+            if (resp.isSuccessful) {
+                val providers = JSONObject(resp.body?.string().orEmpty()).optJSONObject("providers")
+                providers?.keys()?.forEach { name ->
+                    if (name != "default") {
+                        client.newCall(
+                            authRequest("/providers/proxies/${urlEncode(name)}")
+                                .put("".toRequestBody(null))
+                                .build()
+                        ).execute().close()
+                        proxyUpdated++
+                    }
+                }
+            }
+        }
+        client.newCall(authRequest("/providers/rules").get().build()).execute().use { resp ->
+            if (resp.isSuccessful) {
+                val providers = JSONObject(resp.body?.string().orEmpty()).optJSONObject("providers")
+                providers?.keys()?.forEach { name ->
+                    client.newCall(
+                        authRequest("/providers/rules/${urlEncode(name)}")
+                            .put("".toRequestBody(null))
+                            .build()
+                    ).execute().close()
+                    ruleUpdated++
+                }
+            }
+        }
+        proxyUpdated to ruleUpdated
+    }
+
+    fun openTrafficWebSocket(onSample: (TrafficSample) -> Unit): WebSocket {
+        val req = Request.Builder()
+            .url("$wsBaseUrl/traffic")
+            .header("Authorization", "Bearer $secret")
+            .build()
+        return client.newWebSocket(req, object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                try {
+                    val obj = JSONObject(text)
+                    onSample(
+                        TrafficSample(
+                            upBytesPerSec = obj.optLong("up", 0L),
+                            downBytesPerSec = obj.optLong("down", 0L)
+                        )
+                    )
+                } catch (_: Exception) {
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            }
+        })
+    }
+
+    private fun urlEncode(value: String): String {
+        return URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+    }
+
+    companion object {
+        const val DEFAULT_DELAY_TEST_URL = "https://cp.cloudflare.com/generate_204"
+        const val FALLBACK_DELAY_TEST_URL = "http://www.gstatic.com/generate_204"
+        private val GROUP_TYPES = setOf("Selector", "URLTest", "Fallback", "LoadBalance")
+
+        fun parseProviderSubscriptions(jsonBody: String): List<ProviderTrafficInfo> {
+            val root = try {
+                JSONObject(jsonBody)
+            } catch (_: Exception) {
+                return emptyList()
+            }
+            val providers = root.optJSONObject("providers") ?: return emptyList()
+            val result = mutableListOf<ProviderTrafficInfo>()
+            val keys = providers.keys()
+            while (keys.hasNext()) {
+                val name = keys.next()
+                if (name == "default") continue
+                val obj = providers.optJSONObject(name) ?: continue
+                val subObj = obj.optJSONObject("subscriptionInfo") ?: continue
+                val upload = subObj.optLong("Upload", subObj.optLong("upload", 0L))
+                val download = subObj.optLong("Download", subObj.optLong("download", 0L))
+                val total = subObj.optLong("Total", subObj.optLong("total", 0L))
+                val expire = subObj.optLong("Expire", subObj.optLong("expire", 0L))
+                if (total <= 0L) continue
+                val nodeCount = obj.optJSONArray("proxies")?.length() ?: 0
+                result.add(
+                    ProviderTrafficInfo(
+                        name = name,
+                        nodeCount = nodeCount,
+                        subscription = SubscriptionInfo(
+                            uploadBytes = upload,
+                            downloadBytes = download,
+                            totalBytes = total,
+                            expireEpochSec = expire
+                        )
+                    )
+                )
+            }
+            return result.sortedBy { it.name.lowercase() }
+        }
+
+        fun parseProxiesSnapshot(jsonBody: String): ProxiesSnapshot {
+            val root = JSONObject(jsonBody)
+            val proxiesObj = root.optJSONObject("proxies") ?: return ProxiesSnapshot(emptyList(), emptyMap())
+
+            val nodes = linkedMapOf<String, ProxyNodeInfo>()
+            val groupMap = linkedMapOf<String, ProxyGroupInfo>()
+
+            val keys = proxiesObj.keys()
+            while (keys.hasNext()) {
+                val name = keys.next()
+                val obj = proxiesObj.optJSONObject(name) ?: continue
+                val type = obj.optString("type")
+                val history = obj.optJSONArray("history")
+                val lastDelay = if (history != null && history.length() > 0) {
+                    val d = history.getJSONObject(history.length() - 1).optInt("delay", -1)
+                    if (d > 0) d else -1
+                } else {
+                    null
+                }
+                nodes[name] = ProxyNodeInfo(name = name, type = type, delayMs = lastDelay)
+
+                if (type in GROUP_TYPES && name != "GLOBAL") {
+                    val allArr = obj.optJSONArray("all") ?: JSONArray()
+                    val all = (0 until allArr.length()).map { allArr.optString(it) }
+                    val fixedRaw = obj.optString("fixed", "").ifBlank { null }
+                    groupMap[name] = ProxyGroupInfo(
+                        name = name,
+                        type = type,
+                        now = obj.optString("now", ""),
+                        fixed = fixedRaw,
+                        all = all,
+                        icon = obj.optString("icon", "").ifBlank { null }
+                    )
+                }
+            }
+
+            // Preserve GLOBAL ordering if present, otherwise insertion order
+            val globalOrder = proxiesObj.optJSONObject("GLOBAL")?.optJSONArray("all")
+            val orderedGroups = mutableListOf<ProxyGroupInfo>()
+            if (globalOrder != null) {
+                for (i in 0 until globalOrder.length()) {
+                    val name = globalOrder.optString(i)
+                    groupMap.remove(name)?.let { orderedGroups.add(it) }
+                }
+            }
+            orderedGroups.addAll(groupMap.values)
+
+            return ProxiesSnapshot(groups = orderedGroups, nodes = nodes)
+        }
+    }
+}

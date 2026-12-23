@@ -1,0 +1,36 @@
+# Gradle & build outputs
+.gradle/
+.cache/
+.kotlin/
+build/
+app/build/
+captures/
+*.apk
+*.ap_
+*.aab
+*.dex
+
+# Local config & signing secrets
+local.properties
+keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+
+# Native intermediates & downloaded binaries (fetch via scripts/fetch-cores.sh)
+app/src/main/cpp/hev-socks5-tunnel/
+app/src/main/jniLibs/
+app/src/main/assets/mihomo/
+.cxx/
+obj/
+libs/
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# User configs / secrets
+*.yaml
+!app/src/test/resources/*.yaml

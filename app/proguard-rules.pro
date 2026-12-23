@@ -1,0 +1,6 @@
+-keep class io.ripper.vergemobile.vpn.TunBridge { *; }
+-keepclassmembers class io.ripper.vergemobile.vpn.TunBridge { native <methods>; }
+-dontwarn org.snakeyaml.**
+-dontwarn java.beans.**
+-keep class com.journeyapps.barcodescanner.** { *; }
+-keep class com.google.zxing.** { *; }
