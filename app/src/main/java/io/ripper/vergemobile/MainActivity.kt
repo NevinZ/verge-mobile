@@ -92,9 +92,11 @@ import io.ripper.vergemobile.ui.MainViewModel
 import io.ripper.vergemobile.ui.MoreScreen
 import io.ripper.vergemobile.ui.ProfilesScreen
 import io.ripper.vergemobile.ui.ProxiesScreen
+import io.ripper.vergemobile.ui.ProxyProvidersSheet
 import io.ripper.vergemobile.ui.ThemeMode
 import io.ripper.vergemobile.ui.theme.LocalVergeAccent
 import io.ripper.vergemobile.ui.theme.VergeMobileTheme
+import io.ripper.vergemobile.ui.theme.tabular
 import io.ripper.vergemobile.vpn.VpnState
 
 class MainActivity : ComponentActivity() {
@@ -137,6 +139,7 @@ class MainActivity : ComponentActivity() {
         var currentTab by remember { mutableIntStateOf(0) }
         var moreSection by remember { mutableIntStateOf(0) }
         var scannedUrl by remember { mutableStateOf<String?>(null) }
+        var showProxyProvidersSheet by remember { mutableStateOf(false) }
         val snackbarHostState = remember { SnackbarHostState() }
 
         val qrScanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
@@ -251,6 +254,29 @@ class MainActivity : ComponentActivity() {
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold
                                 )
+                            },
+                            actions = {
+                                if (currentTab == 1 && ui.vpnState is VpnState.Running && ui.proxyProviders.isNotEmpty()) {
+                                    Surface(
+                                        modifier = Modifier
+                                            .padding(end = 14.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .clickable { showProxyProvidersSheet = true },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.16f else 0.10f),
+                                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                        shadowElevation = 0.dp
+                                    ) {
+                                        Text(
+                                            text = "代理集合 (${ui.proxyProviders.size})",
+                                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                                            style = MaterialTheme.typography.labelSmall.tabular(),
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
                             }
                         )
                     }
@@ -407,7 +433,7 @@ class MainActivity : ComponentActivity() {
                             onSelectProxy = viewModel::selectProxy,
                             onUnfixProxy = viewModel::unfixProxy,
                             onTestGroup = viewModel::testGroupDelay,
-                            onTestSingleNode = viewModel::testSingleNodeDelay,
+                            onTestSingleNode = { node, group -> viewModel.testSingleNodeDelay(node, group) },
                             onRefresh = viewModel::updateProviders,
                             onTogglePinGroup = viewModel::togglePinGroup
                         )
@@ -464,6 +490,16 @@ class MainActivity : ComponentActivity() {
         }
 
         val release = ui.availableUpdate
+        if (showProxyProvidersSheet) {
+            ProxyProvidersSheet(
+                providers = ui.proxyProviders,
+                isRefreshingAll = ui.isRefreshingProviders,
+                updatingProviderName = ui.updatingProviderName,
+                onUpdateAll = viewModel::updateProviders,
+                onUpdateSingle = viewModel::updateSingleProvider,
+                onDismiss = { showProxyProvidersSheet = false }
+            )
+        }
         if (ui.showUpdateDialog && release != null) {
             val progress = ui.updateDownloadProgress
             val sizeText = if (release.apkSizeBytes > 0L) {

@@ -257,6 +257,7 @@ fun DashboardScreen(
                 isRunning = isRunning,
                 testingNodeName = ui.testingNodeName,
                 testingGroupName = ui.testingGroupName,
+                testingNodes = ui.testingNodes,
                 onSelectRuleEntry = onSelectRuleEntry,
                 onSelectProxy = { groupName, nodeName ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -801,6 +802,7 @@ private fun CurrentNodeCascadeCard(
     isRunning: Boolean,
     testingNodeName: String?,
     testingGroupName: String?,
+    testingNodes: Set<String> = emptySet(),
     onSelectRuleEntry: (String) -> Unit,
     onSelectProxy: (String, String) -> Unit,
     onUnfixProxy: (String) -> Unit,
@@ -841,7 +843,7 @@ private fun CurrentNodeCascadeCard(
     val leafNodeInfo = nodes[leafGroup.now]
     val leafRegion = remember(leafNodeName) { detectRegionBadge(leafNodeName) }
     val leafDelay = leafNodeInfo?.delayMs
-    val isTestingLeaf = testingNodeName == leafGroup.now && leafGroup.now.isNotBlank()
+    val isTestingLeaf = leafGroup.now.isNotBlank() && (testingNodeName == leafGroup.now || leafGroup.now in testingNodes)
     val isTestingLeafGroup = testingGroupName == leafGroup.name
 
     var pickingEntry by remember { mutableStateOf(false) }
@@ -1088,6 +1090,7 @@ private fun CurrentNodeCascadeCard(
                         rowHops.forEach { hopGroup ->
                             val hopTarget = hopGroup.now.ifBlank { "自动" }
                             val hopDelay = nodes[hopGroup.now]?.delayMs
+                            val hopTesting = hopGroup.now.isNotBlank() && (testingNodeName == hopGroup.now || hopGroup.now in testingNodes)
                             val hopPinned = !hopGroup.fixed.isNullOrBlank() && hopGroup.type != "Selector"
                             CascadeOutlinedField(
                                 modifier = Modifier.weight(1f),
@@ -1095,6 +1098,7 @@ private fun CurrentNodeCascadeCard(
                                 value = hopTarget,
                                 meta = null,
                                 delayMs = hopDelay,
+                                isTesting = hopTesting,
                                 showEmptyDelayDash = true,
                                 isPinned = hopPinned,
                                 onUnfix = if (isRunning && hopPinned) {
@@ -1120,6 +1124,7 @@ private fun CurrentNodeCascadeCard(
                     value = leafNodeName,
                     meta = null,
                     delayMs = leafDelay,
+                    isTesting = isTestingLeaf,
                     showEmptyDelayDash = true,
                     isPinned = leafPinned,
                     onUnfix = if (isRunning && leafPinned) {
@@ -1175,6 +1180,7 @@ private fun CurrentNodeCascadeCard(
             groupByName = groupByName,
             showUnfix = showUnfix,
             isTestingGroup = testingGroupName == activeHop.name,
+            testingNodes = testingNodes,
             nodeSort = nodeSort,
             onCycleSort = { nodeSort = nodeSort.next() },
             onTestGroup = if (isRunning) ({ onTestGroup(activeHop.name) }) else null,
@@ -1198,6 +1204,7 @@ private fun CascadeOutlinedField(
     value: String,
     meta: String? = null,
     delayMs: Int? = null,
+    isTesting: Boolean = false,
     showEmptyDelayDash: Boolean = false,
     isPinned: Boolean = false,
     onUnfix: (() -> Unit)? = null,
@@ -1256,6 +1263,7 @@ private fun CascadeOutlinedField(
                         )
                     }
                     when {
+                        isTesting -> DelayBadgePill(delayMs = delayMs, isTesting = true)
                         delayMs != null -> DelayBadgePill(delayMs = delayMs, isTesting = false)
                         showEmptyDelayDash -> Surface(
                             shape = RoundedCornerShape(999.dp),
@@ -1423,6 +1431,7 @@ private fun CascadePickerSheet(
     optionMeta: Map<String, String> = emptyMap(),
     showUnfix: Boolean,
     isTestingGroup: Boolean = false,
+    testingNodes: Set<String> = emptySet(),
     nodeSort: CascadeNodeSort = CascadeNodeSort.DEFAULT,
     onCycleSort: (() -> Unit)? = null,
     onTestGroup: (() -> Unit)? = null,
@@ -1684,6 +1693,7 @@ private fun CascadePickerSheet(
                             else -> ""
                         }
                         val delay = nodeInfo?.delayMs
+                        val isItemTesting = option in testingNodes
                         val tileBg = if (isSelected) {
                             MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.16f else 0.10f)
                                 .compositeOver(MaterialTheme.colorScheme.surface)
@@ -1740,7 +1750,7 @@ private fun CascadePickerSheet(
                                         )
                                     }
                                 }
-                                if (metaText.isNotBlank() || delay != null) {
+                                if (metaText.isNotBlank() || delay != null || isItemTesting) {
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -1755,7 +1765,13 @@ private fun CascadePickerSheet(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
-                                        if (delay != null) {
+                                        if (isItemTesting) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(13.dp),
+                                                strokeWidth = 1.8.dp,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        } else if (delay != null) {
                                             val delayColor = when {
                                                 delay <= 0 -> VergeColors.LatencyBad
                                                 delay < 200 -> VergeColors.LatencyGood
@@ -1799,6 +1815,7 @@ private fun CascadePickerSheet(
                             }
                         } else null
                         val delay = nodeInfo?.delayMs
+                        val isItemTesting = option in testingNodes
                         val rowBg = if (isSelected) {
                             MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.16f else 0.09f)
                                 .compositeOver(MaterialTheme.colorScheme.surface)
@@ -1910,7 +1927,13 @@ private fun CascadePickerSheet(
                                             maxLines = 1
                                         )
                                     }
-                                    if (delay != null) {
+                                    if (isItemTesting) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(13.dp),
+                                            strokeWidth = 1.8.dp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    } else if (delay != null) {
                                         SoftDelayPill(delayMs = delay)
                                     }
                                     if (isSelected) {

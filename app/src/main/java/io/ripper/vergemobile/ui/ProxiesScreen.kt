@@ -27,10 +27,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
@@ -54,11 +57,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -88,11 +93,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.ripper.vergemobile.api.ProxyGroupInfo
+import io.ripper.vergemobile.api.ProxyProviderInfo
+import io.ripper.vergemobile.core.SubscriptionInfo
 import io.ripper.vergemobile.ui.theme.LocalVergeDarkTheme
 import io.ripper.vergemobile.ui.theme.VergeColors
 import io.ripper.vergemobile.ui.theme.tabular
 import io.ripper.vergemobile.vpn.VpnState
 import kotlinx.coroutines.launch
+
+private val PROXY_GROUP_TYPES = setOf("Selector", "URLTest", "Fallback", "LoadBalance")
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -103,7 +112,7 @@ fun ProxiesScreen(
     onSelectProxy: (String, String) -> Unit,
     onUnfixProxy: (String) -> Unit,
     onTestGroup: (String) -> Unit,
-    onTestSingleNode: (String) -> Unit = {},
+    onTestSingleNode: (String, String?) -> Unit = { _, _ -> },
     onRefresh: () -> Unit = {},
     onTogglePinGroup: (String) -> Unit = {}
 ) {
@@ -573,19 +582,22 @@ fun ProxiesScreen(
                                 top = 2.dp,
                                 bottom = 88.dp
                             ),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                            verticalArrangement = Arrangement.spacedBy(if (singleColumn) 7.dp else 9.dp)
                         ) {
                             items(filteredNodes, key = { "${pageGroup.name}:$it" }) { nodeName ->
                                 val isSelected = isRunning && nodeName == pageGroup.now
                                 val nodeInfo = ui.nodes[nodeName]
+                                val isNodeTesting = ui.testingNodeName == nodeName || nodeName in ui.testingNodes
+                                val canTapTest = isRunning
                                 CommercialNodeTile(
                                     name = nodeName,
                                     protocol = nodeInfo?.type.orEmpty(),
                                     udp = nodeInfo?.udp == true,
                                     xudp = nodeInfo?.xudp == true,
                                     delayMs = nodeInfo?.delayMs,
-                                    isTesting = ui.testingNodeName == nodeName,
+                                    isTesting = isNodeTesting,
+                                    canTapTest = canTapTest,
                                     selected = isSelected,
                                     singleColumn = singleColumn,
                                     enabled = isRunning && pageGroup.isManualOrPinnable,
@@ -593,10 +605,14 @@ fun ProxiesScreen(
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         onSelectProxy(pageGroup.name, nodeName)
                                     },
+                                    onTestClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onTestSingleNode(nodeName, pageGroup.name)
+                                    },
                                     onLongClick = {
                                         if (isRunning) {
                                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            onTestSingleNode(nodeName)
+                                            onTestSingleNode(nodeName, pageGroup.name)
                                         }
                                     }
                                 )
@@ -844,14 +860,19 @@ private fun CommercialNodeTile(
     xudp: Boolean = false,
     delayMs: Int?,
     isTesting: Boolean,
+    canTapTest: Boolean,
     selected: Boolean,
     singleColumn: Boolean,
     enabled: Boolean,
     onClick: () -> Unit,
+    onTestClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
     val isDark = LocalVergeDarkTheme.current
     val regionBadge = remember(name) { detectRegionBadge(name) }
+    val displayTitle = remember(regionBadge, name) {
+        if (regionBadge != null) "$regionBadge $name" else name
+    }
     val selectedBg = MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.16f else 0.09f)
         .compositeOver(MaterialTheme.colorScheme.surface)
     val bgColor by animateColorAsState(
@@ -869,18 +890,19 @@ private fun CommercialNodeTile(
         isDark -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
         else -> null
     }
+    val cornerRadius = if (singleColumn) 13.dp else 15.dp
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(if (singleColumn) 64.dp else 88.dp)
-            .clip(RoundedCornerShape(18.dp))
+            .height(if (singleColumn) 52.dp else 82.dp)
+            .clip(RoundedCornerShape(cornerRadius))
             .combinedClickable(
                 enabled = enabled,
                 onClick = onClick,
                 onLongClick = onLongClick
             ),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(cornerRadius),
         color = bgColor,
         border = tileBorder,
         shadowElevation = if (selected || isDark) 0.dp else 2.dp
@@ -889,47 +911,56 @@ private fun CommercialNodeTile(
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 14.dp),
+                    .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(
-                    modifier = Modifier.weight(1f).padding(end = 12.dp),
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
                     if (selected) {
                         Icon(
                             Icons.Default.CheckCircle,
                             contentDescription = null,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(15.dp),
                             tint = MaterialTheme.colorScheme.primary
                         )
                     }
-                    if (regionBadge != null) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
                         Text(
-                            text = regionBadge,
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = name,
-                            style = MaterialTheme.typography.bodyMedium,
+                            text = displayTitle,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        ProtocolChip(protocol, udp = udp, xudp = xudp, selected = selected)
+                        ProtocolChip(
+                            protocol = protocol,
+                            udp = udp,
+                            xudp = xudp,
+                            selected = selected,
+                            compact = true
+                        )
                     }
                 }
-                SignalLatencyIndicator(delayMs = delayMs, isTesting = isTesting)
+                SignalLatencyIndicator(
+                    delayMs = delayMs,
+                    isTesting = isTesting,
+                    compact = false,
+                    showUntestedAction = canTapTest,
+                    onClick = if (canTapTest) onTestClick else null
+                )
             }
         } else {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(
@@ -937,30 +968,22 @@ private fun CommercialNodeTile(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.Top
                 ) {
-                    Row(
+                    Text(
+                        text = displayTitle,
                         modifier = Modifier.weight(1f).padding(end = 4.dp),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        if (regionBadge != null) {
-                            Text(
-                                text = regionBadge,
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                        }
-                        Text(
-                            text = name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontSize = 12.5.sp,
+                            lineHeight = 16.sp
+                        ),
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     if (selected) {
                         Icon(
                             Icons.Default.CheckCircle,
                             contentDescription = null,
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(14.dp),
                             tint = MaterialTheme.colorScheme.primary
                         )
                     }
@@ -971,8 +994,21 @@ private fun CommercialNodeTile(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ProtocolChip(protocol, udp = udp, xudp = xudp, selected = selected)
-                    SignalLatencyIndicator(delayMs = delayMs, isTesting = isTesting)
+                    ProtocolChip(
+                        modifier = Modifier.weight(1f, fill = false).padding(end = 4.dp),
+                        protocol = protocol,
+                        udp = udp,
+                        xudp = xudp,
+                        selected = selected,
+                        compact = true
+                    )
+                    SignalLatencyIndicator(
+                        delayMs = delayMs,
+                        isTesting = isTesting,
+                        compact = true,
+                        showUntestedAction = canTapTest,
+                        onClick = if (canTapTest) onTestClick else null
+                    )
                 }
             }
         }
@@ -981,34 +1017,56 @@ private fun CommercialNodeTile(
 
 @Composable
 private fun ProtocolChip(
+    modifier: Modifier = Modifier,
     protocol: String,
     udp: Boolean = false,
     xudp: Boolean = false,
-    selected: Boolean = false
+    selected: Boolean = false,
+    compact: Boolean = false
 ) {
-    val groupTypes = remember { setOf("Selector", "URLTest", "Fallback", "LoadBalance") }
+    val rawProtocol = protocol.ifBlank { "Node" }
+    val displayProtocol = if (compact) {
+        when (rawProtocol.lowercase()) {
+            "shadowsocks" -> "SS"
+            "shadowsocksr" -> "SSR"
+            "hysteria2" -> "Hy2"
+            "hysteria" -> "Hy"
+            "wireguard" -> "WG"
+            else -> rawProtocol
+        }
+    } else {
+        rawProtocol
+    }
     val chipBg = if (selected) {
         MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
             .compositeOver(MaterialTheme.colorScheme.surface)
     } else {
         MaterialTheme.colorScheme.surfaceVariant
     }
-    val showCap = protocol !in groupTypes && (xudp || udp)
+    val showCap = protocol !in PROXY_GROUP_TYPES && (xudp || udp)
     val capLabel = if (xudp) "XUDP" else "UDP"
     Row(
+        modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 4.dp)
     ) {
         Surface(
             shape = RoundedCornerShape(4.dp),
             color = chipBg
         ) {
             Text(
-                text = protocol.ifBlank { "Node" },
-                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp),
+                text = displayProtocol,
+                modifier = Modifier.padding(
+                    horizontal = if (compact) 4.dp else 5.dp,
+                    vertical = 1.dp
+                ),
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontSize = if (compact) 9.5.sp else 10.5.sp
+                ),
                 color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
         if (showCap) {
@@ -1026,11 +1084,12 @@ private fun ProtocolChip(
             ) {
                 Text(
                     text = capLabel,
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                    modifier = Modifier.padding(horizontal = if (compact) 3.5.dp else 4.dp, vertical = 1.dp),
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = if (compact) 8.5.sp else 9.5.sp),
                     fontWeight = FontWeight.Medium,
                     color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }
@@ -1038,15 +1097,42 @@ private fun ProtocolChip(
 }
 
 @Composable
-private fun SignalLatencyIndicator(delayMs: Int?, isTesting: Boolean) {
+private fun SignalLatencyIndicator(
+    delayMs: Int?,
+    isTesting: Boolean,
+    compact: Boolean = false,
+    showUntestedAction: Boolean = false,
+    onClick: (() -> Unit)? = null
+) {
+    val hitModifier = Modifier
+        .clip(RoundedCornerShape(6.dp))
+        .then(if (onClick != null && !isTesting) Modifier.clickable(onClick = onClick) else Modifier)
+        .padding(horizontal = 4.dp, vertical = 2.dp)
+
     if (isTesting) {
-        CircularProgressIndicator(
-            modifier = Modifier.size(13.dp),
-            strokeWidth = 2.dp
-        )
+        Box(modifier = hitModifier, contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(13.dp),
+                strokeWidth = 1.8.dp,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
         return
     }
-    if (delayMs == null) return
+    if (delayMs == null) {
+        if (showUntestedAction) {
+            Text(
+                text = "--",
+                modifier = hitModifier,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp).tabular(),
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+        return
+    }
 
     val color = when {
         delayMs <= 0 -> VergeColors.LatencyBad
@@ -1063,30 +1149,309 @@ private fun SignalLatencyIndicator(delayMs: Int?, isTesting: Boolean) {
     val mutedColor = MaterialTheme.colorScheme.outlineVariant
 
     Row(
+        modifier = hitModifier,
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp)
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 5.dp)
     ) {
-        Canvas(modifier = Modifier.size(width = 13.dp, height = 11.dp)) {
-            val barWidth = 2.8.dp.toPx()
-            val gap = 1.8.dp.toPx()
-            val heights = listOf(0.4f, 0.7f, 1.0f)
-            heights.forEachIndexed { idx, frac ->
-                val barH = size.height * frac
-                val x = idx * (barWidth + gap)
-                val y = size.height - barH
-                drawRoundRect(
-                    color = if (idx < activeBars) color else mutedColor,
-                    topLeft = Offset(x, y),
-                    size = Size(barWidth, barH),
-                    cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
+        if (compact) {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(color)
+            )
+            Text(
+                text = if (delayMs <= 0) "超时" else "${delayMs}ms",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp).tabular(),
+                fontWeight = FontWeight.SemiBold,
+                color = color,
+                maxLines = 1,
+                softWrap = false
+            )
+        } else {
+            Canvas(modifier = Modifier.size(width = 13.dp, height = 11.dp)) {
+                val barWidth = 2.8.dp.toPx()
+                val gap = 1.8.dp.toPx()
+                val heights = listOf(0.4f, 0.7f, 1.0f)
+                heights.forEachIndexed { idx, frac ->
+                    val barH = size.height * frac
+                    val x = idx * (barWidth + gap)
+                    val y = size.height - barH
+                    drawRoundRect(
+                        color = if (idx < activeBars) color else mutedColor,
+                        topLeft = Offset(x, y),
+                        size = Size(barWidth, barH),
+                        cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
+                    )
+                }
+            }
+            Text(
+                text = if (delayMs <= 0) "超时" else "$delayMs ms",
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp).tabular(),
+                fontWeight = FontWeight.SemiBold,
+                color = color,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ProxyProvidersSheet(
+    providers: List<ProxyProviderInfo>,
+    isRefreshingAll: Boolean,
+    updatingProviderName: String?,
+    onUpdateAll: () -> Unit,
+    onUpdateSingle: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val isDark = LocalVergeDarkTheme.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val spinTransition = rememberInfiniteTransition(label = "providerSpin")
+    val spinAngle by spinTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "providerSpinAngle"
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "代理集合",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
                 )
+                Button(
+                    onClick = onUpdateAll,
+                    enabled = !isRefreshingAll,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    if (isRefreshingAll) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(
+                        text = "更新全部",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            if (providers.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(120.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "当前配置没有代理集合",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 500.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(providers, key = { it.name }) { provider ->
+                        val isRefreshingThis = isRefreshingAll || updatingProviderName == provider.name
+                        val canRefresh = provider.vehicleType != "INLINE" && !isRefreshingThis
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isDark) Color(0xFF161E2E) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                            shadowElevation = 0.dp
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .padding(end = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Text(
+                                                text = provider.name,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            ProviderTagBadge(text = provider.nodeCount.toString())
+                                            ProviderTagBadge(text = provider.vehicleType)
+                                        }
+                                        Text(
+                                            text = "更新于: ${formatRelativeTime(provider.updatedAtEpochMs)}",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp).tabular(),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1
+                                        )
+                                    }
+
+                                    val sub = provider.subscription
+                                    if (sub != null) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = "${SubscriptionInfo.formatTrafficBytes(sub.usedBytes)} / ${SubscriptionInfo.formatTrafficBytes(sub.totalBytes)}",
+                                                style = MaterialTheme.typography.labelSmall.tabular(),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1
+                                            )
+                                            Text(
+                                                text = if (sub.expireEpochSec > 0L) sub.formattedExpireDate() else "-",
+                                                style = MaterialTheme.typography.labelSmall.tabular(),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1
+                                            )
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.20f))
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth(sub.usageFraction.coerceAtLeast(if (sub.usedBytes > 0L) 0.02f else 0f))
+                                                    .height(6.dp)
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(
+                                                        if (sub.usageFraction >= 0.9f) VergeColors.LatencyBad
+                                                        else MaterialTheme.colorScheme.primary
+                                                    )
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .width(0.6.dp)
+                                        .height(if (provider.subscription != null) 46.dp else 28.dp)
+                                        .background(MaterialTheme.colorScheme.outlineVariant)
+                                )
+                                IconButton(
+                                    onClick = { onUpdateSingle(provider.name) },
+                                    enabled = canRefresh,
+                                    modifier = Modifier.size(38.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = "更新 ${provider.name}",
+                                        modifier = Modifier
+                                            .size(19.dp)
+                                            .rotate(if (isRefreshingThis) spinAngle else 0f),
+                                        tint = when {
+                                            isRefreshingThis -> MaterialTheme.colorScheme.primary
+                                            provider.vehicleType == "INLINE" -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                                            else -> MaterialTheme.colorScheme.primary
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)
+                ) {
+                    Text("关闭", style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun ProviderTagBadge(text: String) {
+    Surface(
+        shape = RoundedCornerShape(5.dp),
+        color = Color.Transparent,
+        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+        shadowElevation = 0.dp
+    ) {
         Text(
-            text = if (delayMs <= 0) "超时" else "$delayMs ms",
-            style = MaterialTheme.typography.bodySmall.tabular(),
-            fontWeight = FontWeight.SemiBold,
-            color = color
+            text = text,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp).tabular(),
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.primary,
+            maxLines = 1
         )
+    }
+}
+
+private fun formatRelativeTime(epochMs: Long?, nowMs: Long = System.currentTimeMillis()): String {
+    if (epochMs == null || epochMs <= 0L) return "-"
+    val diffSec = ((nowMs - epochMs) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSec < 60L -> "几秒前"
+        diffSec < 3600L -> "${diffSec / 60L} 分钟前"
+        diffSec < 86400L -> "${diffSec / 3600L} 小时前"
+        else -> "${diffSec / 86400L} 天前"
     }
 }

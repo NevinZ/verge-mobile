@@ -14,6 +14,8 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.concurrent.TimeUnit
 
 data class ProxyGroupInfo(
@@ -33,7 +35,8 @@ data class ProxyNodeInfo(
     val type: String,
     val delayMs: Int? = null,
     val udp: Boolean = false,
-    val xudp: Boolean = false
+    val xudp: Boolean = false,
+    val providerName: String? = null
 )
 
 data class ProxiesSnapshot(
@@ -67,9 +70,18 @@ data class RulesSummary(
     val matchProxy: String? = null
 )
 
+data class ProxyProviderInfo(
+    val name: String,
+    val vehicleType: String,
+    val nodeCount: Int,
+    val updatedAtEpochMs: Long?,
+    val subscription: SubscriptionInfo?
+)
+
 data class ProvidersSnapshot(
     val subscriptions: List<ProviderTrafficInfo>,
-    val nodes: Map<String, ProxyNodeInfo>
+    val nodes: Map<String, ProxyNodeInfo>,
+    val providers: List<ProxyProviderInfo> = emptyList()
 )
 
 class MihomoApiClient(
@@ -173,8 +185,28 @@ class MihomoApiClient(
     suspend fun testProxyDelay(
         proxyName: String,
         testUrl: String = DEFAULT_DELAY_TEST_URL,
-        timeoutMs: Int = 5000
+        timeoutMs: Int = 5000,
+        providerName: String? = null
     ): Int = withContext(Dispatchers.IO) {
+        if (!providerName.isNullOrBlank()) {
+            val (primaryCode, primaryDelay) = executeProviderProxyDelay(providerName, proxyName, testUrl, timeoutMs)
+            if (primaryDelay > 0) return@withContext primaryDelay
+            if (primaryCode == 404) {
+                val (directCode, directDelay) = executeProxyDelay(proxyName, testUrl, timeoutMs)
+                if (directDelay > 0) return@withContext directDelay
+                if (directCode != 404 && testUrl != FALLBACK_DELAY_TEST_URL) {
+                    val (_, fallbackDirect) = executeProxyDelay(proxyName, FALLBACK_DELAY_TEST_URL, 5000)
+                    if (fallbackDirect > 0) return@withContext fallbackDirect
+                }
+                return@withContext -1
+            }
+            if (testUrl != FALLBACK_DELAY_TEST_URL) {
+                val (_, fallbackDelay) = executeProviderProxyDelay(providerName, proxyName, FALLBACK_DELAY_TEST_URL, 5000)
+                if (fallbackDelay > 0) return@withContext fallbackDelay
+            }
+            return@withContext -1
+        }
+
         val (primaryCode, primaryDelay) = executeProxyDelay(proxyName, testUrl, timeoutMs)
         if (primaryDelay > 0) return@withContext primaryDelay
         if (primaryCode != 404 && testUrl != FALLBACK_DELAY_TEST_URL) {
@@ -182,6 +214,37 @@ class MihomoApiClient(
             if (fallbackDelay > 0) return@withContext fallbackDelay
         }
         -1
+    }
+
+    private fun executeProviderProxyDelay(
+        providerName: String,
+        proxyName: String,
+        testUrl: String,
+        timeoutMs: Int
+    ): Pair<Int, Int> {
+        val url = buildApiUrl(
+            "providers",
+            "proxies",
+            providerName,
+            proxyName,
+            "healthcheck",
+            queryParams = mapOf("url" to testUrl, "timeout" to timeoutMs.toString())
+        )
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $secret")
+            .get()
+            .build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return resp.code to -1
+                val obj = JSONObject(resp.body?.string().orEmpty())
+                val d = obj.optInt("delay", -1)
+                resp.code to if (d > 0) d else -1
+            }
+        } catch (_: Exception) {
+            0 to -1
+        }
     }
 
     private fun executeProxyDelay(
@@ -316,16 +379,28 @@ class MihomoApiClient(
 
     suspend fun getProvidersSnapshot(): ProvidersSnapshot = withContext(Dispatchers.IO) {
         client.newCall(authRequest("/providers/proxies").get().build()).execute().use { resp ->
-            if (!resp.isSuccessful) return@use ProvidersSnapshot(emptyList(), emptyMap())
+            if (!resp.isSuccessful) return@use ProvidersSnapshot(emptyList(), emptyMap(), emptyList())
             val body = resp.body?.string().orEmpty()
             ProvidersSnapshot(
                 subscriptions = parseProviderSubscriptions(body),
-                nodes = parseProviderNodes(body)
+                nodes = parseProviderNodes(body),
+                providers = parseProxyProviders(body)
             )
         }
     }
 
     suspend fun getProviderSubscriptions(): List<ProviderTrafficInfo> = getProvidersSnapshot().subscriptions
+
+    suspend fun updateProxyProvider(providerName: String) = withContext(Dispatchers.IO) {
+        val req = authRequest(buildApiUrl("providers", "proxies", providerName))
+            .put("".toRequestBody(null))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("HTTP ${resp.code}")
+            }
+        }
+    }
 
     suspend fun updateAllProviders(): Pair<Int, Int> = withContext(Dispatchers.IO) {
         var proxyUpdated = 0
@@ -334,7 +409,10 @@ class MihomoApiClient(
             if (resp.isSuccessful) {
                 val providers = JSONObject(resp.body?.string().orEmpty()).optJSONObject("providers")
                 providers?.keys()?.forEach { name ->
-                    if (name != "default") {
+                    val vehicle = providers.optJSONObject(name)?.optString("vehicleType", "")?.trim().orEmpty()
+                    val isExternalProvider = name != "default" &&
+                        (vehicle.equals("HTTP", ignoreCase = true) || vehicle.equals("File", ignoreCase = true))
+                    if (isExternalProvider) {
                         client.newCall(
                             authRequest(buildApiUrl("providers", "proxies", name))
                                 .put("".toRequestBody(null))
@@ -415,6 +493,67 @@ class MihomoApiClient(
         fun parseRuleProxyCounts(jsonBody: String): Map<String, Int> =
             parseRulesSummary(jsonBody).counts
 
+        fun parseIsoTimestampMs(raw: String?): Long? {
+            if (raw.isNullOrBlank()) return null
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("0001-01-01")) return null
+            return runCatching { OffsetDateTime.parse(trimmed).toInstant().toEpochMilli() }
+                .recoverCatching { Instant.parse(trimmed).toEpochMilli() }
+                .getOrNull()
+        }
+
+        fun parseProxyProviders(jsonBody: String): List<ProxyProviderInfo> {
+            val root = try {
+                JSONObject(jsonBody)
+            } catch (_: Exception) {
+                return emptyList()
+            }
+            val providers = root.optJSONObject("providers") ?: return emptyList()
+            val result = mutableListOf<ProxyProviderInfo>()
+            val keys = providers.keys()
+            while (keys.hasNext()) {
+                val name = keys.next()
+                if (name == "default") continue
+                val obj = providers.optJSONObject(name) ?: continue
+                val vehicleRaw = obj.optString("vehicleType", "").trim()
+                if (!vehicleRaw.equals("HTTP", ignoreCase = true) &&
+                    !vehicleRaw.equals("File", ignoreCase = true)
+                ) continue
+                val vehicleType = vehicleRaw.uppercase()
+                val nodeCount = obj.optJSONArray("proxies")?.length() ?: 0
+                val updatedAtMs = parseIsoTimestampMs(obj.optString("updatedAt", ""))
+                val subObj = obj.optJSONObject("subscriptionInfo")
+                val subscription = if (subObj != null) {
+                    val upload = subObj.optLong("Upload", subObj.optLong("upload", 0L))
+                    val download = subObj.optLong("Download", subObj.optLong("download", 0L))
+                    val total = subObj.optLong("Total", subObj.optLong("total", 0L))
+                    val expire = subObj.optLong("Expire", subObj.optLong("expire", 0L))
+                    if (total > 0L) {
+                        SubscriptionInfo(
+                            uploadBytes = upload,
+                            downloadBytes = download,
+                            totalBytes = total,
+                            expireEpochSec = expire
+                        )
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+                result.add(
+                    ProxyProviderInfo(
+                        name = name,
+                        vehicleType = vehicleType,
+                        nodeCount = nodeCount,
+                        updatedAtEpochMs = updatedAtMs,
+                        subscription = subscription
+                    )
+                )
+            }
+            return result.sortedBy { it.name.lowercase() }
+        }
+
         fun parseProviderSubscriptions(jsonBody: String): List<ProviderTrafficInfo> {
             val root = try {
                 JSONObject(jsonBody)
@@ -463,6 +602,14 @@ class MihomoApiClient(
             while (keys.hasNext()) {
                 val providerName = keys.next()
                 val obj = providers.optJSONObject(providerName) ?: continue
+                val vehicleType = obj.optString("vehicleType", "").trim()
+                val realProvider = if (!providerName.equals("default", ignoreCase = true) &&
+                    !vehicleType.equals("Compatible", ignoreCase = true)
+                ) {
+                    providerName
+                } else {
+                    null
+                }
                 val proxies = obj.optJSONArray("proxies") ?: continue
                 for (i in 0 until proxies.length()) {
                     val p = proxies.optJSONObject(i) ?: continue
@@ -485,7 +632,8 @@ class MihomoApiClient(
                             type = type,
                             delayMs = lastDelay,
                             udp = udp,
-                            xudp = xudp
+                            xudp = xudp,
+                            providerName = realProvider
                         )
                     } else {
                         val bestType = if (existing.type.isNotBlank() && existing.type != "Node") {
@@ -503,7 +651,8 @@ class MihomoApiClient(
                             type = bestType,
                             delayMs = bestDelay,
                             udp = existing.udp || udp,
-                            xudp = existing.xudp || xudp
+                            xudp = existing.xudp || xudp,
+                            providerName = existing.providerName ?: realProvider
                         )
                     }
                 }
@@ -533,7 +682,8 @@ class MihomoApiClient(
                         type = bestType,
                         delayMs = bestDelay,
                         udp = existing.udp || extraInfo.udp,
-                        xudp = existing.xudp || extraInfo.xudp
+                        xudp = existing.xudp || extraInfo.xudp,
+                        providerName = existing.providerName ?: extraInfo.providerName
                     )
                 }
             }

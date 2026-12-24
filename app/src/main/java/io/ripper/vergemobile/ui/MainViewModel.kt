@@ -13,6 +13,7 @@ import io.ripper.vergemobile.api.ProviderTrafficInfo
 import io.ripper.vergemobile.api.ProxiesSnapshot
 import io.ripper.vergemobile.api.ProxyGroupInfo
 import io.ripper.vergemobile.api.ProxyNodeInfo
+import io.ripper.vergemobile.api.ProxyProviderInfo
 import io.ripper.vergemobile.api.RulesSummary
 import io.ripper.vergemobile.api.TrafficSample
 import io.ripper.vergemobile.core.AppReleaseInfo
@@ -39,6 +40,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.OkHttpClient
@@ -84,6 +87,8 @@ data class UiState(
     val profiles: List<ProfileMeta> = emptyList(),
     val profileStats: Map<String, ProfileStats> = emptyMap(),
     val providerSubscriptions: List<ProviderTrafficInfo> = emptyList(),
+    val proxyProviders: List<ProxyProviderInfo> = emptyList(),
+    val updatingProviderName: String? = null,
     val activeProfileId: String? = null,
     val stripPrivateDns: Boolean = true,
     val connections: List<ConnectionItem> = emptyList(),
@@ -101,6 +106,7 @@ data class UiState(
     val updatingProfileId: String? = null,
     val testingGroupName: String? = null,
     val testingNodeName: String? = null,
+    val testingNodes: Set<String> = emptySet(),
     val connectivityTargets: List<ConnectivityTarget> = MainViewModel.DEFAULT_CONNECTIVITY_TARGETS,
     val connectivityResults: Map<String, Int> = emptyMap(),
     val isCheckingConnectivity: Boolean = false,
@@ -205,6 +211,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         defaultRuleEntry = null,
                         nodes = emptyMap(),
                         providerSubscriptions = emptyList(),
+                        proxyProviders = emptyList(),
+                        updatingProviderName = null,
+                        testingGroupName = null,
+                        testingNodeName = null,
+                        testingNodes = emptySet(),
                         connections = emptyList(),
                         traffic = TrafficSample(0L, 0L),
                         trafficHistory = emptyList(),
@@ -239,13 +250,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     tick++
                     if (tick % 3 == 0 && _ui.value.vpnState is VpnState.Running && _ui.value.testingGroupName == null) {
-                        runCatching { fetchMergedProxies(api) }.onSuccess { (snapshot, providerSubs) ->
+                        runCatching { fetchMergedProxies(api) }.onSuccess { merged ->
                             if (_ui.value.vpnState is VpnState.Running) {
-                                _ui.value = _ui.value.copy(
-                                    groups = snapshot.groups,
-                                    nodes = snapshot.nodes,
-                                    providerSubscriptions = providerSubs
-                                )
+                                _ui.update { current ->
+                                    current.copy(
+                                        groups = merged.snapshot.groups,
+                                        nodes = merged.snapshot.nodes,
+                                        providerSubscriptions = merged.subscriptions,
+                                        proxyProviders = merged.providers
+                                    )
+                                }
                             }
                         }
                     }
@@ -279,7 +293,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun fetchMergedProxies(api: MihomoApiClient): Pair<ProxiesSnapshot, List<ProviderTrafficInfo>> {
+    private data class MergedRuntimeProxies(
+        val snapshot: ProxiesSnapshot,
+        val subscriptions: List<ProviderTrafficInfo>,
+        val providers: List<ProxyProviderInfo>
+    )
+
+    private suspend fun fetchMergedProxies(api: MihomoApiClient): MergedRuntimeProxies {
         val snapshot = api.getProxies()
         val providersSnap = runCatching { api.getProvidersSnapshot() }.getOrNull()
         val withProviders = if (providersSnap != null) {
@@ -296,14 +316,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         val subs = providersSnap?.subscriptions ?: _ui.value.providerSubscriptions
-        return ProxiesSnapshot(snapshot.groups, mergedNodes) to subs
+        val providers = providersSnap?.providers ?: _ui.value.proxyProviders
+        return MergedRuntimeProxies(
+            snapshot = ProxiesSnapshot(snapshot.groups, mergedNodes),
+            subscriptions = subs,
+            providers = providers
+        )
     }
 
     fun refreshRuntimeData() {
         val api = VergeVpnService.activeApiClient ?: return
         viewModelScope.launch {
             try {
-                val (snapshot, providerSubs) = fetchMergedProxies(api)
+                val merged = fetchMergedProxies(api)
                 val rulesSummary = runCatching { api.getRulesSummary() }
                     .getOrDefault(RulesSummary(_ui.value.ruleEntryCounts, _ui.value.defaultRuleEntry))
                 val mode = api.getMode()
@@ -311,11 +336,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val trafficSnapshot = currentTrafficStatsSnapshot()
                 _ui.update { current ->
                     current.copy(
-                        groups = snapshot.groups,
+                        groups = merged.snapshot.groups,
                         ruleEntryCounts = rulesSummary.counts,
                         defaultRuleEntry = rulesSummary.matchProxy,
-                        nodes = snapshot.nodes,
-                        providerSubscriptions = providerSubs,
+                        nodes = merged.snapshot.nodes,
+                        providerSubscriptions = merged.subscriptions,
+                        proxyProviders = merged.providers,
                         mode = mode,
                         coreVersion = ver,
                         trafficStats = trafficSnapshot
@@ -351,12 +377,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 api.selectProxy(groupName, proxyName)
                 evictProbeConnections()
-                val (snapshot, providerSubs) = fetchMergedProxies(api)
-                _ui.value = _ui.value.copy(
-                    groups = snapshot.groups,
-                    nodes = snapshot.nodes,
-                    providerSubscriptions = providerSubs
-                )
+                val merged = fetchMergedProxies(api)
+                _ui.update { current ->
+                    current.copy(
+                        groups = merged.snapshot.groups,
+                        nodes = merged.snapshot.nodes,
+                        providerSubscriptions = merged.subscriptions,
+                        proxyProviders = merged.providers
+                    )
+                }
             } catch (e: Exception) {
                 setMessage("切换节点失败: ${e.message}")
             }
@@ -369,12 +398,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 api.unfixProxy(groupName)
                 evictProbeConnections()
-                val (snapshot, providerSubs) = fetchMergedProxies(api)
-                _ui.value = _ui.value.copy(
-                    groups = snapshot.groups,
-                    nodes = snapshot.nodes,
-                    providerSubscriptions = providerSubs
-                )
+                val merged = fetchMergedProxies(api)
+                _ui.update { current ->
+                    current.copy(
+                        groups = merged.snapshot.groups,
+                        nodes = merged.snapshot.nodes,
+                        providerSubscriptions = merged.subscriptions,
+                        proxyProviders = merged.providers
+                    )
+                }
             } catch (e: Exception) {
                 setMessage("取消固定失败: ${e.message}")
             }
@@ -383,12 +415,87 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun testGroupDelay(groupName: String) {
         val api = VergeVpnService.activeApiClient ?: return
+        val testedGroup = _ui.value.groups.firstOrNull { it.name == groupName }
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(isBusy = true, testingGroupName = groupName)
+            if (testedGroup != null && testedGroup.all.isNotEmpty()) {
+                val targets = testedGroup.all.distinct()
+                val targetSet = targets.toSet()
+                _ui.update {
+                    it.copy(
+                        isBusy = true,
+                        testingGroupName = groupName,
+                        testingNodes = it.testingNodes + targetSet
+                    )
+                }
+                try {
+                    val semaphore = Semaphore(12)
+                    val results = java.util.concurrent.ConcurrentHashMap<String, Int>()
+                    coroutineScope {
+                        targets.map { nodeName ->
+                            async(Dispatchers.IO) {
+                                val providerName = _ui.value.nodes[nodeName]?.providerName
+                                val rawDelay = semaphore.withPermit {
+                                    runCatching { api.testProxyDelay(nodeName, providerName = providerName) }.getOrDefault(-1)
+                                }
+                                val cleanDelay = if (rawDelay > 0) rawDelay else -1
+                                results[nodeName] = cleanDelay
+                                _ui.update { current ->
+                                    val updatedNodes = current.nodes.toMutableMap()
+                                    val existing = updatedNodes[nodeName]
+                                    updatedNodes[nodeName] = if (existing != null) {
+                                        existing.copy(delayMs = cleanDelay)
+                                    } else {
+                                        ProxyNodeInfo(name = nodeName, type = "Node", delayMs = cleanDelay)
+                                    }
+                                    current.copy(
+                                        nodes = updatedNodes,
+                                        testingNodes = current.testingNodes - nodeName
+                                    )
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    val merged = runCatching { fetchMergedProxies(api) }.getOrNull()
+                    val okCount = results.values.count { it > 0 }
+                    _ui.update { current ->
+                        val baseNodes = (merged?.snapshot?.nodes ?: current.nodes).toMutableMap()
+                        for ((nodeName, d) in results) {
+                            val existing = baseNodes[nodeName]
+                            baseNodes[nodeName] = if (existing != null) {
+                                existing.copy(delayMs = d)
+                            } else {
+                                ProxyNodeInfo(name = nodeName, type = "Node", delayMs = d)
+                            }
+                        }
+                        current.copy(
+                            groups = merged?.snapshot?.groups ?: current.groups,
+                            nodes = baseNodes,
+                            providerSubscriptions = merged?.subscriptions ?: current.providerSubscriptions,
+                            proxyProviders = merged?.providers ?: current.proxyProviders,
+                            isBusy = false,
+                            testingGroupName = null,
+                            testingNodes = current.testingNodes - targetSet
+                        )
+                    }
+                    setMessage("测速完成：$okCount/${targets.size} 可用")
+                } catch (e: Exception) {
+                    _ui.update {
+                        it.copy(
+                            isBusy = false,
+                            testingGroupName = null,
+                            testingNodes = it.testingNodes - targetSet
+                        )
+                    }
+                    setMessage("测速失败: ${e.message}")
+                }
+                return@launch
+            }
+
+            _ui.update { it.copy(isBusy = true, testingGroupName = groupName) }
             try {
                 val delayMap = api.testGroupDelay(groupName)
-                val (snapshot, providerSubs) = fetchMergedProxies(api)
-                val mergedNodes = snapshot.nodes.toMutableMap()
+                val merged = fetchMergedProxies(api)
+                val mergedNodes = merged.snapshot.nodes.toMutableMap()
                 for ((nodeName, delay) in delayMap) {
                     val cleanDelay = if (delay > 0) delay else -1
                     val existing = mergedNodes[nodeName]
@@ -398,33 +505,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         ProxyNodeInfo(name = nodeName, type = "Node", delayMs = cleanDelay)
                     }
                 }
-                val groupTypes = setOf("Selector", "URLTest", "Fallback", "LoadBalance")
-                val testedGroup = snapshot.groups.firstOrNull { it.name == groupName }
-                if (testedGroup != null) {
-                    for (nodeName in testedGroup.all) {
-                        val existing = mergedNodes[nodeName]
-                        if (existing?.type in groupTypes) continue
-                        if (nodeName !in delayMap && existing?.delayMs == null) {
-                            mergedNodes[nodeName] = if (existing != null) {
-                                existing.copy(delayMs = -1)
-                            } else {
-                                ProxyNodeInfo(name = nodeName, type = "Node", delayMs = -1)
-                            }
-                        }
-                    }
-                }
                 val okCount = delayMap.values.count { it > 0 }
-                val totalCount = testedGroup?.all?.size ?: delayMap.size
-                _ui.value = _ui.value.copy(
-                    groups = snapshot.groups,
-                    nodes = mergedNodes,
-                    providerSubscriptions = providerSubs,
-                    isBusy = false,
-                    testingGroupName = null
-                )
-                setMessage("测速完成：$okCount/$totalCount 可用")
+                _ui.update { current ->
+                    current.copy(
+                        groups = merged.snapshot.groups,
+                        nodes = mergedNodes,
+                        providerSubscriptions = merged.subscriptions,
+                        proxyProviders = merged.providers,
+                        isBusy = false,
+                        testingGroupName = null
+                    )
+                }
+                setMessage("测速完成：$okCount/${delayMap.size} 可用")
             } catch (e: Exception) {
-                _ui.value = _ui.value.copy(isBusy = false, testingGroupName = null)
+                _ui.update { it.copy(isBusy = false, testingGroupName = null) }
                 setMessage("测速失败: ${e.message}")
             }
         }
@@ -433,14 +527,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun testSingleNodeDelay(nodeName: String, fallbackGroupName: String? = null) {
         val api = VergeVpnService.activeApiClient ?: return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(testingNodeName = nodeName)
+            _ui.update {
+                it.copy(
+                    testingNodeName = nodeName,
+                    testingNodes = it.testingNodes + nodeName
+                )
+            }
             try {
-                var delay = api.testProxyDelay(nodeName)
-                val updatedNodes = _ui.value.nodes.toMutableMap()
-                if (delay <= 0 && !fallbackGroupName.isNullOrBlank()) {
+                val providerName = _ui.value.nodes[nodeName]?.providerName
+                var delay = api.testProxyDelay(nodeName, providerName = providerName)
+                val groupResults = if (delay <= 0 && !fallbackGroupName.isNullOrBlank()) {
                     val delayMap = runCatching { api.testGroupDelay(fallbackGroupName) }.getOrNull()
                     if (!delayMap.isNullOrEmpty()) {
-                        for ((name, d) in delayMap) {
+                        delay = delayMap[nodeName]?.takeIf { it > 0 } ?: -1
+                    }
+                    delayMap
+                } else {
+                    null
+                }
+                _ui.update { current ->
+                    val updatedNodes = current.nodes.toMutableMap()
+                    if (!groupResults.isNullOrEmpty()) {
+                        for ((name, d) in groupResults) {
                             if (d > 0) {
                                 val existingItem = updatedNodes[name]
                                 updatedNodes[name] = if (existingItem != null) {
@@ -450,18 +558,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                         }
-                        delay = delayMap[nodeName]?.takeIf { it > 0 } ?: -1
                     }
+                    val existing = updatedNodes[nodeName]
+                    updatedNodes[nodeName] = if (existing != null) {
+                        existing.copy(delayMs = delay)
+                    } else {
+                        ProxyNodeInfo(name = nodeName, type = "Node", delayMs = delay)
+                    }
+                    current.copy(
+                        nodes = updatedNodes,
+                        testingNodeName = if (current.testingNodeName == nodeName) null else current.testingNodeName,
+                        testingNodes = current.testingNodes - nodeName
+                    )
                 }
-                val existing = updatedNodes[nodeName]
-                updatedNodes[nodeName] = if (existing != null) {
-                    existing.copy(delayMs = delay)
-                } else {
-                    ProxyNodeInfo(name = nodeName, type = "Node", delayMs = delay)
-                }
-                _ui.value = _ui.value.copy(nodes = updatedNodes, testingNodeName = null)
             } catch (_: Exception) {
-                _ui.value = _ui.value.copy(testingNodeName = null)
+                _ui.update { current ->
+                    current.copy(
+                        testingNodeName = if (current.testingNodeName == nodeName) null else current.testingNodeName,
+                        testingNodes = current.testingNodes - nodeName
+                    )
+                }
             }
         }
     }
@@ -496,21 +612,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateProviders() {
         val api = VergeVpnService.activeApiClient ?: return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(isBusy = true, isRefreshingProviders = true)
+            _ui.update { it.copy(isBusy = true, isRefreshingProviders = true) }
             try {
                 val (p, r) = api.updateAllProviders()
-                val (snapshot, providerSubs) = fetchMergedProxies(api)
-                _ui.value = _ui.value.copy(
-                    groups = snapshot.groups,
-                    nodes = snapshot.nodes,
-                    providerSubscriptions = providerSubs,
-                    isBusy = false,
-                    isRefreshingProviders = false
-                )
+                val merged = fetchMergedProxies(api)
+                _ui.update { current ->
+                    current.copy(
+                        groups = merged.snapshot.groups,
+                        nodes = merged.snapshot.nodes,
+                        providerSubscriptions = merged.subscriptions,
+                        proxyProviders = merged.providers,
+                        isBusy = false,
+                        isRefreshingProviders = false
+                    )
+                }
                 setMessage("已更新 $p 个代理集、$r 个规则集")
             } catch (e: Exception) {
-                _ui.value = _ui.value.copy(isBusy = false, isRefreshingProviders = false)
+                _ui.update { it.copy(isBusy = false, isRefreshingProviders = false) }
                 setMessage("更新失败: ${e.message}")
+            }
+        }
+    }
+
+    fun updateSingleProvider(providerName: String) {
+        val api = VergeVpnService.activeApiClient ?: return
+        viewModelScope.launch {
+            _ui.update { it.copy(updatingProviderName = providerName) }
+            try {
+                api.updateProxyProvider(providerName)
+                val merged = fetchMergedProxies(api)
+                _ui.update { current ->
+                    current.copy(
+                        groups = merged.snapshot.groups,
+                        nodes = merged.snapshot.nodes,
+                        providerSubscriptions = merged.subscriptions,
+                        proxyProviders = merged.providers,
+                        updatingProviderName = null
+                    )
+                }
+                setMessage("已更新代理集合：$providerName")
+            } catch (e: Exception) {
+                _ui.update { it.copy(updatingProviderName = null) }
+                setMessage("更新 $providerName 失败: ${e.message}")
             }
         }
     }
