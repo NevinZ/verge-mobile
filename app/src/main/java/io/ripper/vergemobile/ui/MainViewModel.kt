@@ -13,6 +13,7 @@ import io.ripper.vergemobile.api.ProviderTrafficInfo
 import io.ripper.vergemobile.api.ProxiesSnapshot
 import io.ripper.vergemobile.api.ProxyGroupInfo
 import io.ripper.vergemobile.api.ProxyNodeInfo
+import io.ripper.vergemobile.api.RulesSummary
 import io.ripper.vergemobile.api.TrafficSample
 import io.ripper.vergemobile.core.AppReleaseInfo
 import io.ripper.vergemobile.core.AppUpdater
@@ -22,6 +23,9 @@ import io.ripper.vergemobile.core.ProfileMeta
 import io.ripper.vergemobile.core.ProfileRepository
 import io.ripper.vergemobile.core.ProfileStats
 import io.ripper.vergemobile.core.SecureStorage
+import io.ripper.vergemobile.core.TrafficDates
+import io.ripper.vergemobile.core.TrafficStatsAccumulator
+import io.ripper.vergemobile.core.TrafficStatsSnapshot
 import io.ripper.vergemobile.ui.theme.AccentPalette
 import io.ripper.vergemobile.vpn.VergeVpnService
 import io.ripper.vergemobile.vpn.VpnState
@@ -33,6 +37,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okhttp3.Call
 import okhttp3.EventListener
@@ -70,6 +75,11 @@ data class UiState(
     val accentPalette: AccentPalette = AccentPalette.OCEAN,
     val groups: List<ProxyGroupInfo> = emptyList(),
     val previewGroups: List<ProxyGroupInfo> = emptyList(),
+    val ruleEntryCounts: Map<String, Int> = emptyMap(),
+    val previewRuleEntryCounts: Map<String, Int> = emptyMap(),
+    val defaultRuleEntry: String? = null,
+    val previewDefaultRuleEntry: String? = null,
+    val selectedRuleEntry: String? = null,
     val nodes: Map<String, ProxyNodeInfo> = emptyMap(),
     val profiles: List<ProfileMeta> = emptyList(),
     val profileStats: Map<String, ProfileStats> = emptyMap(),
@@ -81,6 +91,7 @@ data class UiState(
     val trafficHistory: List<TrafficSample> = emptyList(),
     val totalUpBytes: Long = 0L,
     val totalDownBytes: Long = 0L,
+    val trafficStats: TrafficStatsSnapshot = TrafficStatsSnapshot(),
     val bypassedPackages: Set<String> = emptySet(),
     val installedApps: List<InstalledAppInfo> = emptyList(),
     val logs: List<String> = emptyList(),
@@ -108,6 +119,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val storage = SecureStorage(application)
     private val profileRepo = ProfileRepository(application, storage)
 
+    private val trafficLock = Any()
+    private val trafficStatsAcc = TrafficStatsAccumulator.deserialize(storage.getString(KEY_TRAFFIC_STATS, ""))
+    private var lastTrafficFlushMs = 0L
+    private var lastTrafficSnapshotDate: String = TrafficDates.todayString()
+
     private val _ui = MutableStateFlow(
         UiState(
             themeMode = runCatching {
@@ -130,6 +146,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .filter { it.isNotEmpty() }
                 .distinct(),
             connectivityTargets = loadConnectivityTargets(storage),
+            trafficStats = currentTrafficStatsSnapshot(),
+            selectedRuleEntry = storage.getString(KEY_SELECTED_RULE_ENTRY, "").ifBlank { null },
             autoCheckUpdate = storage.getBoolean(KEY_AUTO_CHECK_UPDATE, true),
             customRules = CustomRule.deserializeList(storage.getString(VergeVpnService.KEY_CUSTOM_RULES, ""))
         )
@@ -183,6 +201,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     detachTrafficSocket()
                     _ui.value = _ui.value.copy(
                         groups = emptyList(),
+                        ruleEntryCounts = emptyMap(),
+                        defaultRuleEntry = null,
                         nodes = emptyMap(),
                         providerSubscriptions = emptyList(),
                         connections = emptyList(),
@@ -284,19 +304,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val (snapshot, providerSubs) = fetchMergedProxies(api)
+                val rulesSummary = runCatching { api.getRulesSummary() }
+                    .getOrDefault(RulesSummary(_ui.value.ruleEntryCounts, _ui.value.defaultRuleEntry))
                 val mode = api.getMode()
                 val ver = api.getVersion()
-                _ui.value = _ui.value.copy(
-                    groups = snapshot.groups,
-                    nodes = snapshot.nodes,
-                    providerSubscriptions = providerSubs,
-                    mode = mode,
-                    coreVersion = ver
-                )
+                val trafficSnapshot = currentTrafficStatsSnapshot()
+                _ui.update { current ->
+                    current.copy(
+                        groups = snapshot.groups,
+                        ruleEntryCounts = rulesSummary.counts,
+                        defaultRuleEntry = rulesSummary.matchProxy,
+                        nodes = snapshot.nodes,
+                        providerSubscriptions = providerSubs,
+                        mode = mode,
+                        coreVersion = ver,
+                        trafficStats = trafficSnapshot
+                    )
+                }
             } catch (e: Exception) {
                 setMessage("刷新失败: ${e.message}")
             }
         }
+    }
+
+    fun selectRuleEntry(entryName: String) {
+        storage.putString(KEY_SELECTED_RULE_ENTRY, entryName)
+        _ui.value = _ui.value.copy(selectedRuleEntry = entryName)
     }
 
     fun switchMode(mode: String) {
@@ -792,9 +825,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else r
             }
         }
+        val previewSummary = computePreviewRulesSummary(_ui.value.activeProfileId, next)
         storage.putString(VergeVpnService.KEY_CUSTOM_RULES, CustomRule.serializeList(next))
         _ui.value = _ui.value.copy(
             customRules = next,
+            previewRuleEntryCounts = previewSummary.counts,
+            previewDefaultRuleEntry = previewSummary.matchProxy,
             rulesDirty = _ui.value.vpnState is VpnState.Running
         )
         return Result.success(Unit)
@@ -804,18 +840,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val next = _ui.value.customRules.map { r ->
             if (r.id == id) r.copy(enabled = enabled) else r
         }
+        val previewSummary = computePreviewRulesSummary(_ui.value.activeProfileId, next)
         storage.putString(VergeVpnService.KEY_CUSTOM_RULES, CustomRule.serializeList(next))
         _ui.value = _ui.value.copy(
             customRules = next,
+            previewRuleEntryCounts = previewSummary.counts,
+            previewDefaultRuleEntry = previewSummary.matchProxy,
             rulesDirty = _ui.value.vpnState is VpnState.Running
         )
     }
 
     fun deleteCustomRule(id: String) {
         val next = _ui.value.customRules.filterNot { it.id == id }
+        val previewSummary = computePreviewRulesSummary(_ui.value.activeProfileId, next)
         storage.putString(VergeVpnService.KEY_CUSTOM_RULES, CustomRule.serializeList(next))
         _ui.value = _ui.value.copy(
             customRules = next,
+            previewRuleEntryCounts = previewSummary.counts,
+            previewDefaultRuleEntry = previewSummary.matchProxy,
             rulesDirty = _ui.value.vpnState is VpnState.Running
         )
     }
@@ -914,6 +956,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.value = _ui.value.copy(statusMessage = null)
     }
 
+    fun resetTrafficStats() {
+        val now = System.currentTimeMillis()
+        val today = TrafficDates.todayString(now)
+        val recent = TrafficDates.last7Days(now)
+        val snapshot = synchronized(trafficLock) {
+            trafficStatsAcc.reset()
+            storage.putString(KEY_TRAFFIC_STATS, trafficStatsAcc.serialize())
+            lastTrafficFlushMs = now
+            lastTrafficSnapshotDate = today
+            trafficStatsAcc.snapshot(
+                todayDate = today,
+                recentDates = recent
+            )
+        }
+        _ui.update { current ->
+            current.copy(
+                trafficStats = snapshot,
+                totalUpBytes = 0L,
+                totalDownBytes = 0L
+            )
+        }
+        setMessage("已清零流量统计")
+    }
+
+    private fun currentTrafficStatsSnapshot(): TrafficStatsSnapshot {
+        val now = System.currentTimeMillis()
+        val today = TrafficDates.todayString(now)
+        val recent = TrafficDates.last7Days(now)
+        return synchronized(trafficLock) {
+            lastTrafficSnapshotDate = today
+            trafficStatsAcc.snapshot(todayDate = today, recentDates = recent)
+        }
+    }
+
+    private fun flushTrafficStats() {
+        synchronized(trafficLock) {
+            storage.putString(KEY_TRAFFIC_STATS, trafficStatsAcc.serialize())
+            lastTrafficFlushMs = System.currentTimeMillis()
+        }
+    }
+
     private fun refreshProfiles() {
         val allProfiles = profileRepo.listProfiles()
         val activeId = profileRepo.getActiveProfileId()
@@ -923,25 +1006,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 statsMap[meta.id] = ConfigSanitizer.extractProfileStats(yaml)
             }
         }
-        val preview = activeId?.let { id ->
-            profileRepo.readProfileYaml(id)?.let { yaml ->
-                ConfigSanitizer.extractPreviewGroups(yaml).map { (name, pair) ->
-                    ProxyGroupInfo(
-                        name = name,
-                        type = pair.first,
-                        now = pair.second.firstOrNull().orEmpty(),
-                        fixed = null,
-                        all = pair.second
-                    )
-                }
+        val activeYaml = activeId?.let { profileRepo.readProfileYaml(it) }
+        val preview = activeYaml?.let { yaml ->
+            ConfigSanitizer.extractPreviewGroups(yaml).map { (name, pair) ->
+                ProxyGroupInfo(
+                    name = name,
+                    type = pair.first,
+                    now = pair.second.firstOrNull().orEmpty(),
+                    fixed = null,
+                    all = pair.second
+                )
             }
         } ?: emptyList()
+        val previewSummary = activeYaml?.let { yaml ->
+            ConfigSanitizer.extractRulesSummary(yaml, _ui.value.customRules)
+        } ?: RulesSummary(emptyMap(), null)
         _ui.value = _ui.value.copy(
             profiles = allProfiles,
             profileStats = statsMap,
             activeProfileId = activeId,
-            previewGroups = preview
+            previewGroups = preview,
+            previewRuleEntryCounts = previewSummary.counts,
+            previewDefaultRuleEntry = previewSummary.matchProxy
         )
+    }
+
+    private fun computePreviewRulesSummary(
+        activeId: String?,
+        customRules: List<CustomRule>
+    ): RulesSummary {
+        val yaml = activeId?.let { profileRepo.readProfileYaml(it) } ?: return RulesSummary(emptyMap(), null)
+        return ConfigSanitizer.extractRulesSummary(yaml, customRules)
     }
 
     private fun setMessage(msg: String) {
@@ -951,17 +1046,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun attachTrafficSocket() {
         detachTrafficSocket()
         trafficSocket = VergeVpnService.activeApiClient?.openTrafficWebSocket { sample ->
-            val nextHistory = (_ui.value.trafficHistory + sample).takeLast(30)
-            _ui.value = _ui.value.copy(
-                traffic = sample,
-                trafficHistory = nextHistory,
-                totalUpBytes = _ui.value.totalUpBytes + sample.upBytesPerSec,
-                totalDownBytes = _ui.value.totalDownBytes + sample.downBytesPerSec
-            )
+            val now = System.currentTimeMillis()
+            val today = TrafficDates.todayString(now)
+            val hasDelta = sample.upBytesPerSec > 0L || sample.downBytesPerSec > 0L
+            val statsSnapshot = synchronized(trafficLock) {
+                val dateChanged = today != lastTrafficSnapshotDate
+                if (hasDelta || dateChanged) {
+                    if (hasDelta) {
+                        trafficStatsAcc.addSample(today, sample.upBytesPerSec, sample.downBytesPerSec)
+                        if (now - lastTrafficFlushMs >= 10_000L) {
+                            storage.putString(KEY_TRAFFIC_STATS, trafficStatsAcc.serialize())
+                            lastTrafficFlushMs = now
+                        }
+                    }
+                    lastTrafficSnapshotDate = today
+                    trafficStatsAcc.snapshot(
+                        todayDate = today,
+                        recentDates = TrafficDates.last7Days(now)
+                    )
+                } else {
+                    null
+                }
+            }
+            _ui.update { current ->
+                current.copy(
+                    traffic = sample,
+                    trafficHistory = (current.trafficHistory + sample).takeLast(30),
+                    totalUpBytes = current.totalUpBytes + sample.upBytesPerSec,
+                    totalDownBytes = current.totalDownBytes + sample.downBytesPerSec,
+                    trafficStats = statsSnapshot ?: current.trafficStats
+                )
+            }
         }
     }
 
     private fun detachTrafficSocket() {
+        flushTrafficStats()
         trafficSocket?.close(1000, null)
         trafficSocket = null
     }
@@ -976,6 +1096,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val KEY_ACCENT_PALETTE = "accent_palette"
         private const val KEY_PINNED_GROUPS = "pinned_groups"
         private const val KEY_CONNECTIVITY_TARGETS = "connectivity_targets"
+        private const val KEY_TRAFFIC_STATS = "traffic_stats_v1"
+        private const val KEY_SELECTED_RULE_ENTRY = "selected_rule_entry"
         private const val KEY_AUTO_CHECK_UPDATE = "auto_check_update"
 
         val DEFAULT_CONNECTIVITY_TARGETS = listOf(

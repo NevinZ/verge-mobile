@@ -177,4 +177,29 @@ class MihomoApiParsingTest {
         assertTrue(merged["US-Trojan-01"]?.xudp == true)
         assertEquals("Fallback", merged["ExistingGroup"]?.type)
     }
+
+    @Test
+    fun parsesRuleProxyCountsFromMihomoApi() {
+        val rulesJson = """
+            {
+              "rules": [
+                {"type": "DomainSuffix", "payload": "google.com", "proxy": "Foreign"},
+                {"type": "DomainSuffix", "payload": "youtube.com", "proxy": "Foreign"},
+                {"type": "GeoIP", "payload": "CN", "proxy": "DIRECT"},
+                {"type": "Match", "payload": "", "proxy": "Manual"},
+                {"type": "Domain", "payload": "empty.test", "proxy": "  "}
+              ]
+            }
+        """.trimIndent()
+
+        val counts = MihomoApiClient.parseRuleProxyCounts(rulesJson)
+        assertEquals(3, counts.size)
+        assertEquals(2, counts["Foreign"])
+        assertEquals(1, counts["DIRECT"])
+        assertEquals(1, counts["Manual"])
+
+        val summary = MihomoApiClient.parseRulesSummary(rulesJson)
+        assertEquals("Manual", summary.matchProxy)
+        assertEquals(counts, summary.counts)
+    }
 }

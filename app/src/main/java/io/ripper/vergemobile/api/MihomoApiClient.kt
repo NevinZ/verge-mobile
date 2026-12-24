@@ -62,6 +62,11 @@ data class ProviderTrafficInfo(
     val subscription: SubscriptionInfo
 )
 
+data class RulesSummary(
+    val counts: Map<String, Int>,
+    val matchProxy: String? = null
+)
+
 data class ProvidersSnapshot(
     val subscriptions: List<ProviderTrafficInfo>,
     val nodes: Map<String, ProxyNodeInfo>
@@ -122,6 +127,15 @@ class MihomoApiClient(
             JSONObject(body).optString("mode", "rule")
         }
     }
+
+    suspend fun getRulesSummary(): RulesSummary = withContext(Dispatchers.IO) {
+        client.newCall(authRequest("/rules").get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) return@use RulesSummary(emptyMap(), null)
+            parseRulesSummary(resp.body?.string().orEmpty())
+        }
+    }
+
+    suspend fun getRuleProxyCounts(): Map<String, Int> = getRulesSummary().counts
 
     suspend fun patchMode(mode: String) = withContext(Dispatchers.IO) {
         val payload = JSONObject().put("mode", mode).toString().toRequestBody(jsonMediaType)
@@ -375,6 +389,31 @@ class MihomoApiClient(
         const val DEFAULT_DELAY_TEST_URL = "https://cp.cloudflare.com/generate_204"
         const val FALLBACK_DELAY_TEST_URL = "http://www.gstatic.com/generate_204"
         private val GROUP_TYPES = setOf("Selector", "URLTest", "Fallback", "LoadBalance")
+
+        fun parseRulesSummary(jsonBody: String): RulesSummary {
+            val root = try {
+                JSONObject(jsonBody)
+            } catch (_: Exception) {
+                return RulesSummary(emptyMap(), null)
+            }
+            val rules = root.optJSONArray("rules") ?: return RulesSummary(emptyMap(), null)
+            val counts = linkedMapOf<String, Int>()
+            var matchProxy: String? = null
+            for (i in 0 until rules.length()) {
+                val obj = rules.optJSONObject(i) ?: continue
+                val proxy = obj.optString("proxy").trim()
+                if (proxy.isNotEmpty()) {
+                    counts[proxy] = (counts[proxy] ?: 0) + 1
+                    if (obj.optString("type").equals("Match", ignoreCase = true)) {
+                        matchProxy = proxy
+                    }
+                }
+            }
+            return RulesSummary(counts = counts, matchProxy = matchProxy)
+        }
+
+        fun parseRuleProxyCounts(jsonBody: String): Map<String, Int> =
+            parseRulesSummary(jsonBody).counts
 
         fun parseProviderSubscriptions(jsonBody: String): List<ProviderTrafficInfo> {
             val root = try {

@@ -1,8 +1,11 @@
 package io.ripper.vergemobile.vpn
 
+import android.util.Log
 import java.io.File
 
 object TunBridge {
+    private const val TAG = "TunBridge"
+
     init {
         System.loadLibrary("tunbridge")
     }
@@ -12,6 +15,7 @@ object TunBridge {
     private external fun nativeStartTunnel(configPath: String, tunFd: Int): Int
     private external fun nativeStopTunnel()
 
+    @Synchronized
     fun start(workDir: File, tunFd: Int, socksPort: Int, mtu: Int = 1500) {
         stop()
         val confFile = File(workDir, "tun2socks.yaml")
@@ -38,7 +42,13 @@ object TunBridge {
         )
 
         tunnelThread = Thread {
-            nativeStartTunnel(confFile.absolutePath, tunFd)
+            Log.i(TAG, "Starting hev-socks5-tunnel (fd=$tunFd, socks=$socksPort, mtu=$mtu)")
+            val rc = nativeStartTunnel(confFile.absolutePath, tunFd)
+            if (rc == 0) {
+                Log.i(TAG, "hev-socks5-tunnel exited cleanly (rc=0)")
+            } else {
+                Log.e(TAG, "hev-socks5-tunnel exited with error (rc=$rc)")
+            }
         }.apply {
             name = "hev-socks5-tunnel"
             isDaemon = true
@@ -46,14 +56,18 @@ object TunBridge {
         }
     }
 
+    @Synchronized
     fun stop() {
-        try {
-            nativeStopTunnel()
-        } catch (_: Exception) {
-        }
-        try {
-            tunnelThread?.join(1500)
-        } catch (_: Exception) {
+        val t = tunnelThread ?: return
+        if (t.isAlive) {
+            try {
+                nativeStopTunnel()
+            } catch (_: Exception) {
+            }
+            try {
+                t.join(2000)
+            } catch (_: Exception) {
+            }
         }
         tunnelThread = null
     }

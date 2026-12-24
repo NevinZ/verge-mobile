@@ -2,6 +2,16 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范。
 
+## [1.0.2] - 2026-12-24
+
+### Fixed
+- 修复 `TunBridge` 启动 `hev-socks5-tunnel` 前无条件调用 `nativeStopTunnel()` 触发 `SYNC_STOP` 导致首次连接后 `tun0` 无线程收发、全网断网的严重问题，并增加 `@Synchronized` 与退出码日志。
+- 修复 `MainViewModel` 流量 WebSocket 后台回调非原子更新 `UiState` 的竞态问题（改用 `_ui.update`）以及跨零点未刷新今日流量快照的边界问题。
+
+### Added
+- **首页「当前节点」级联卡片全面对齐 Clash Verge Rev**：通过 Mihomo `/rules`（及未连接时 YAML 预览）统计真实规则入口与规则条数，默认优先选中 `MATCH` 兜底规则入口并本地持久化；采用顶部嵌入标签描边框样式，2 个及以上中间代理组自动两列并排；新增延迟着色 Wi-Fi 状态图标、节点排序切换（默认/延迟/名称）与顶边右上角可点击红色图钉（📌）一键取消固定。
+- **本地持久化流量统计**：新增 `TrafficStatsStore` 本地加密按天累计上下行流量（10 秒节流落盘、断开/退出强制落盘），在首页「流量统计」卡片展示今日/近7天/本月/累计汇总，并提供近 7 天柱状图明细弹窗与二次确认清零。
+
 ## [1.0.1] - 2026-12-23
 
 ### Added

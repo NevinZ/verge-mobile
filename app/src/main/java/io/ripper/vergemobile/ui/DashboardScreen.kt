@@ -39,6 +39,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.AltRoute
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
@@ -59,6 +60,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.ViewAgenda
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
@@ -114,6 +116,7 @@ import io.ripper.vergemobile.R
 import io.ripper.vergemobile.api.ProxyGroupInfo
 import io.ripper.vergemobile.api.ProxyNodeInfo
 import io.ripper.vergemobile.api.TrafficSample
+import io.ripper.vergemobile.core.TrafficStatsSnapshot
 import io.ripper.vergemobile.ui.theme.LocalVergeAccent
 import io.ripper.vergemobile.ui.theme.LocalVergeDarkTheme
 import io.ripper.vergemobile.ui.theme.VergeColors
@@ -133,7 +136,9 @@ fun DashboardScreen(
     onAddConnectivityTarget: (String, String) -> Result<Unit> = { _, _ -> Result.success(Unit) },
     onRemoveConnectivityTarget: (String) -> Unit = {},
     onResetConnectivityTargets: () -> Unit = {},
+    onResetTrafficStats: () -> Unit = {},
     onSelectProxy: (String, String) -> Unit = { _, _ -> },
+    onSelectRuleEntry: (String) -> Unit = {},
     onUnfixProxy: (String) -> Unit = {},
     onTestSingleNode: (String, String?) -> Unit = { _, _ -> },
     onTestGroup: (String) -> Unit = {},
@@ -240,13 +245,19 @@ fun DashboardScreen(
 
         // 3.5 Cascading Current Node Selector (规则入口 -> 代理组 -> 节点)
         val activeGroups = if (isRunning && ui.groups.isNotEmpty()) ui.groups else ui.previewGroups
+        val activeRuleCounts = if (isRunning && ui.ruleEntryCounts.isNotEmpty()) ui.ruleEntryCounts else ui.previewRuleEntryCounts
+        val activeDefaultRuleEntry = if (isRunning && ui.ruleEntryCounts.isNotEmpty()) ui.defaultRuleEntry else ui.previewDefaultRuleEntry
         if (activeGroups.isNotEmpty()) {
             CurrentNodeCascadeCard(
                 groups = activeGroups,
+                ruleEntryCounts = activeRuleCounts,
+                defaultRuleEntry = activeDefaultRuleEntry,
+                selectedRuleEntry = ui.selectedRuleEntry,
                 nodes = ui.nodes,
                 isRunning = isRunning,
                 testingNodeName = ui.testingNodeName,
                 testingGroupName = ui.testingGroupName,
+                onSelectRuleEntry = onSelectRuleEntry,
                 onSelectProxy = { groupName, nodeName ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onSelectProxy(groupName, nodeName)
@@ -300,10 +311,12 @@ fun DashboardScreen(
             onResetTargets = onResetConnectivityTargets
         )
 
-        // 5. Compact Dashed-Grid Traffic Sparkline Card with Legend
+        // 5. Compact Dashed-Grid Traffic Sparkline & Persistent Stats Card
         CompactSparklineCard(
             traffic = ui.traffic,
-            history = ui.trafficHistory
+            history = ui.trafficHistory,
+            trafficStats = ui.trafficStats,
+            onResetTrafficStats = onResetTrafficStats
         )
 
         // 6. Security Status Banner
@@ -765,14 +778,30 @@ private fun TelemetryColumn(
     }
 }
 
+private enum class CascadeNodeSort(val label: String) {
+    DEFAULT("默认"),
+    DELAY("延迟"),
+    NAME("名称");
+
+    fun next(): CascadeNodeSort = when (this) {
+        DEFAULT -> DELAY
+        DELAY -> NAME
+        NAME -> DEFAULT
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CurrentNodeCascadeCard(
     groups: List<ProxyGroupInfo>,
+    ruleEntryCounts: Map<String, Int>,
+    defaultRuleEntry: String?,
+    selectedRuleEntry: String?,
     nodes: Map<String, ProxyNodeInfo>,
     isRunning: Boolean,
     testingNodeName: String?,
     testingGroupName: String?,
+    onSelectRuleEntry: (String) -> Unit,
     onSelectProxy: (String, String) -> Unit,
     onUnfixProxy: (String) -> Unit,
     onTestSingleNode: (String, String?) -> Unit,
@@ -780,15 +809,24 @@ private fun CurrentNodeCascadeCard(
     onNavigateToProxies: () -> Unit
 ) {
     val isDark = LocalVergeDarkTheme.current
+    val haptic = LocalHapticFeedback.current
     val groupByName = remember(groups) { groups.associateBy { it.name } }
-    var selectedEntryName by remember { mutableStateOf(groups.first().name) }
-    val entryGroup = groupByName[selectedEntryName] ?: groups.first()
+    val ruleEntryGroups = remember(groups, ruleEntryCounts) {
+        val withRules = groups.filter { (ruleEntryCounts[it.name] ?: 0) > 0 }
+            .sortedByDescending { ruleEntryCounts[it.name] ?: 0 }
+        if (withRules.isNotEmpty()) withRules else groups
+    }
+    val entryGroup = ruleEntryGroups.firstOrNull { it.name == selectedRuleEntry }
+        ?: groupByName[selectedRuleEntry]
+        ?: ruleEntryGroups.firstOrNull { it.name == defaultRuleEntry }
+        ?: groupByName[defaultRuleEntry]
+        ?: ruleEntryGroups.first()
 
     val chain = remember(entryGroup, groupByName) {
         val list = mutableListOf<ProxyGroupInfo>()
         val visited = mutableSetOf<String>()
         var cursor: ProxyGroupInfo? = entryGroup
-        repeat(4) {
+        repeat(6) {
             val g = cursor ?: return@repeat
             if (!visited.add(g.name)) return@repeat
             list.add(g)
@@ -797,6 +835,7 @@ private fun CurrentNodeCascadeCard(
         }
         list
     }
+    val intermediateHops = chain.dropLast(1)
     val leafGroup = chain.last()
     val leafNodeName = leafGroup.now.ifBlank { "未选择" }
     val leafNodeInfo = nodes[leafGroup.now]
@@ -807,6 +846,14 @@ private fun CurrentNodeCascadeCard(
 
     var pickingEntry by remember { mutableStateOf(false) }
     var pickingHopGroup by remember { mutableStateOf<ProxyGroupInfo?>(null) }
+    var nodeSort by remember { mutableStateOf(CascadeNodeSort.DEFAULT) }
+
+    val statusWifiTint = when {
+        leafDelay == null -> MaterialTheme.colorScheme.primary
+        leafDelay <= 0 || leafDelay >= 600 -> VergeColors.LatencyBad
+        leafDelay < 200 -> VergeColors.LatencyGood
+        else -> VergeColors.LatencyMedium
+    }
 
     val bannerBg = MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.14f else 0.08f)
         .compositeOver(MaterialTheme.colorScheme.surface)
@@ -836,14 +883,14 @@ private fun CurrentNodeCascadeCard(
                         modifier = Modifier
                             .size(28.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                            .background(statusWifiTint.copy(alpha = 0.14f)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Public,
+                            imageVector = Icons.Default.Wifi,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.primary
+                            tint = statusWifiTint
                         )
                     }
                     Text(
@@ -878,6 +925,24 @@ private fun CurrentNodeCascadeCard(
                                 )
                             }
                         }
+                    }
+                    IconButton(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            nodeSort = nodeSort.next()
+                        },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Sort,
+                            contentDescription = "节点排序：${nodeSort.label}",
+                            modifier = Modifier.size(17.dp),
+                            tint = if (nodeSort != CascadeNodeSort.DEFAULT) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
                     }
                     Surface(
                         modifier = Modifier
@@ -998,51 +1063,100 @@ private fun CurrentNodeCascadeCard(
                 }
             }
 
-            // Cascading Selector Rows: 规则入口 -> 代理组... -> 节点
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                CascadeSelectorRow(
+            // Cascading Outlined Fields: 规则入口 -> 代理组 (2-col) -> 节点
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val entryRuleCount = ruleEntryCounts[entryGroup.name]?.takeIf { it > 0 }
+                CascadeOutlinedField(
+                    modifier = Modifier.fillMaxWidth(),
                     label = "规则入口",
-                    icon = detectGroupIcon(entryGroup.name),
                     value = entryGroup.name,
-                    meta = "${entryGroup.all.size} 项",
+                    meta = entryRuleCount?.let { "$it 条规则" } ?: "${entryGroup.all.size} 项",
                     delayMs = null,
+                    showEmptyDelayDash = false,
                     isPinned = false,
+                    compact = false,
                     enabled = true,
                     onClick = { pickingEntry = true }
                 )
 
-                chain.forEach { hopGroup ->
-                    val isLeaf = hopGroup.name == leafGroup.name
-                    val hopTarget = hopGroup.now.ifBlank { "自动" }
-                    val hopDelay = nodes[hopGroup.now]?.delayMs
-                    val hopPinned = !hopGroup.fixed.isNullOrBlank() && hopGroup.type != "Selector"
-                    CascadeSelectorRow(
-                        label = if (isLeaf) "节点" else "代理组",
-                        icon = if (isLeaf) detectRegionBadge(hopTarget) else (detectGroupIcon(hopTarget) ?: detectRegionBadge(hopTarget)),
-                        value = hopTarget,
-                        meta = null,
-                        delayMs = hopDelay,
-                        isPinned = hopPinned,
-                        enabled = isRunning && hopGroup.isManualOrPinnable,
-                        onClick = { pickingHopGroup = hopGroup }
-                    )
+                intermediateHops.chunked(2).forEach { rowHops ->
+                    val isTwoCol = rowHops.size == 2
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rowHops.forEach { hopGroup ->
+                            val hopTarget = hopGroup.now.ifBlank { "自动" }
+                            val hopDelay = nodes[hopGroup.now]?.delayMs
+                            val hopPinned = !hopGroup.fixed.isNullOrBlank() && hopGroup.type != "Selector"
+                            CascadeOutlinedField(
+                                modifier = Modifier.weight(1f),
+                                label = "代理组",
+                                value = hopTarget,
+                                meta = null,
+                                delayMs = hopDelay,
+                                showEmptyDelayDash = true,
+                                isPinned = hopPinned,
+                                onUnfix = if (isRunning && hopPinned) {
+                                    {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onUnfixProxy(hopGroup.name)
+                                    }
+                                } else {
+                                    null
+                                },
+                                compact = isTwoCol,
+                                enabled = isRunning && hopGroup.isManualOrPinnable,
+                                onClick = { pickingHopGroup = hopGroup }
+                            )
+                        }
+                    }
                 }
+
+                val leafPinned = !leafGroup.fixed.isNullOrBlank() && leafGroup.type != "Selector"
+                CascadeOutlinedField(
+                    modifier = Modifier.fillMaxWidth(),
+                    label = "节点",
+                    value = leafNodeName,
+                    meta = null,
+                    delayMs = leafDelay,
+                    showEmptyDelayDash = true,
+                    isPinned = leafPinned,
+                    onUnfix = if (isRunning && leafPinned) {
+                        {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onUnfixProxy(leafGroup.name)
+                        }
+                    } else {
+                        null
+                    },
+                    compact = false,
+                    enabled = isRunning && leafGroup.isManualOrPinnable,
+                    onClick = { pickingHopGroup = leafGroup }
+                )
             }
         }
     }
 
     if (pickingEntry) {
+        val entryMeta = remember(ruleEntryGroups, ruleEntryCounts) {
+            ruleEntryGroups.associate { g ->
+                val c = ruleEntryCounts[g.name] ?: 0
+                g.name to if (c > 0) "$c 条规则" else "${g.all.size} 项"
+            }
+        }
         CascadePickerSheet(
             title = "选择规则入口",
-            subtitle = "共 ${groups.size} 个策略组",
-            options = groups.map { it.name },
+            subtitle = "共 ${ruleEntryGroups.size} 个规则入口",
+            options = ruleEntryGroups.map { it.name },
             currentSelection = entryGroup.name,
             nodes = nodes,
             groupByName = groupByName,
+            optionMeta = entryMeta,
             showUnfix = false,
             onUnfix = {},
             onSelect = { name ->
-                selectedEntryName = name
+                onSelectRuleEntry(name)
                 pickingEntry = false
             },
             onDismiss = { pickingEntry = false }
@@ -1061,6 +1175,8 @@ private fun CurrentNodeCascadeCard(
             groupByName = groupByName,
             showUnfix = showUnfix,
             isTestingGroup = testingGroupName == activeHop.name,
+            nodeSort = nodeSort,
+            onCycleSort = { nodeSort = nodeSort.next() },
             onTestGroup = if (isRunning) ({ onTestGroup(activeHop.name) }) else null,
             onUnfix = {
                 onUnfixProxy(activeHop.name)
@@ -1076,89 +1192,127 @@ private fun CurrentNodeCascadeCard(
 }
 
 @Composable
-private fun CascadeSelectorRow(
+private fun CascadeOutlinedField(
+    modifier: Modifier = Modifier,
     label: String,
-    icon: String?,
     value: String,
-    meta: String?,
-    delayMs: Int?,
-    isPinned: Boolean,
-    enabled: Boolean,
+    meta: String? = null,
+    delayMs: Int? = null,
+    showEmptyDelayDash: Boolean = false,
+    isPinned: Boolean = false,
+    onUnfix: (() -> Unit)? = null,
+    compact: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     val isDark = LocalVergeDarkTheme.current
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(enabled = enabled, onClick = onClick),
-        shape = RoundedCornerShape(12.dp),
-        color = if (isDark) Color(0xFF182032) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.50f),
-        border = BorderStroke(
-            0.5.dp,
-            MaterialTheme.colorScheme.outlineVariant
-        ),
-        shadowElevation = 0.dp
-    ) {
-        Row(
+    val pinTint = if (isDark) Color(0xFFF87171) else Color(0xFFEF4444)
+    Box(modifier = modifier) {
+        Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .padding(top = 7.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(enabled = enabled, onClick = onClick),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant
+            ),
+            shadowElevation = 0.dp
         ) {
             Row(
-                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = if (compact) 10.dp else 12.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 8.dp)
             ) {
                 Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.width(50.dp),
-                    maxLines = 1
-                )
-                if (icon != null) {
-                    Text(text = icon, style = MaterialTheme.typography.bodySmall)
-                }
-                Text(
                     text = value,
-                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f),
+                    style = (if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium),
                     fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = if (enabled) {
+                        MaterialTheme.colorScheme.onSurface
+                    } else {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+                    },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-            }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                if (meta != null) {
-                    Text(
-                        text = meta,
-                        style = MaterialTheme.typography.labelSmall.tabular(),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (delayMs != null) {
-                    DelayBadgePill(delayMs = delayMs, isTesting = false)
-                }
-                if (isPinned) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)
+                ) {
+                    if (meta != null) {
+                        Text(
+                            text = meta,
+                            style = MaterialTheme.typography.labelSmall.tabular(),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                    when {
+                        delayMs != null -> DelayBadgePill(delayMs = delayMs, isTesting = false)
+                        showEmptyDelayDash -> Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shadowElevation = 0.dp
+                        ) {
+                            Text(
+                                text = "-",
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                style = MaterialTheme.typography.labelSmall.tabular(),
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
+                    }
                     Icon(
-                        imageVector = Icons.Default.PushPin,
-                        contentDescription = "已固定",
-                        modifier = Modifier.size(13.dp),
-                        tint = MaterialTheme.colorScheme.primary
+                        imageVector = Icons.Default.ArrowDropDown,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            }
+        }
+
+        Text(
+            text = label,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(start = 10.dp)
+                .background(MaterialTheme.colorScheme.surface)
+                .padding(horizontal = 4.dp),
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1
+        )
+
+        if (isPinned) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(end = 22.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surface)
+                    .then(
+                        if (onUnfix != null) Modifier.clickable(onClick = onUnfix)
+                        else Modifier
+                    )
+                    .padding(horizontal = 3.dp, vertical = 1.dp),
+                contentAlignment = Alignment.Center
+            ) {
                 Icon(
-                    imageVector = Icons.Default.ArrowDropDown,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    imageVector = Icons.Default.PushPin,
+                    contentDescription = "点击取消固定",
+                    modifier = Modifier.size(13.dp),
+                    tint = pinTint
                 )
             }
         }
@@ -1266,8 +1420,11 @@ private fun CascadePickerSheet(
     currentSelection: String,
     nodes: Map<String, ProxyNodeInfo>,
     groupByName: Map<String, ProxyGroupInfo>,
+    optionMeta: Map<String, String> = emptyMap(),
     showUnfix: Boolean,
     isTestingGroup: Boolean = false,
+    nodeSort: CascadeNodeSort = CascadeNodeSort.DEFAULT,
+    onCycleSort: (() -> Unit)? = null,
     onTestGroup: (() -> Unit)? = null,
     onUnfix: () -> Unit,
     onSelect: (String) -> Unit,
@@ -1277,9 +1434,23 @@ private fun CascadePickerSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var query by remember { mutableStateOf("") }
     var useGrid by remember(title, options.size) { mutableStateOf(options.size > 10) }
-    val filtered = remember(options, query) {
+    val filtered = remember(options, query, nodeSort, nodes, onCycleSort) {
         val q = query.trim()
-        if (q.isEmpty()) options else options.filter { it.contains(q, ignoreCase = true) }
+        val matched = if (q.isEmpty()) options else options.filter { it.contains(q, ignoreCase = true) }
+        if (onCycleSort == null) {
+            matched
+        } else {
+            when (nodeSort) {
+                CascadeNodeSort.DEFAULT -> matched
+                CascadeNodeSort.DELAY -> matched.sortedWith(
+                    compareBy<String> { name ->
+                        val d = nodes[name]?.delayMs
+                        if (d != null && d > 0) d else Int.MAX_VALUE
+                    }.thenBy { it.lowercase() }
+                )
+                CascadeNodeSort.NAME -> matched.sortedBy { it.lowercase() }
+            }
+        }
     }
 
     ModalBottomSheet(
@@ -1317,6 +1488,47 @@ private fun CascadePickerSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
+                    if (onCycleSort != null) {
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onCycleSort),
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (nodeSort != CascadeNodeSort.DEFAULT) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                            },
+                            shadowElevation = 0.dp
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Sort,
+                                    contentDescription = "切换排序",
+                                    modifier = Modifier.size(14.dp),
+                                    tint = if (nodeSort != CascadeNodeSort.DEFAULT) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                                Text(
+                                    text = nodeSort.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (nodeSort != CascadeNodeSort.DEFAULT) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
                     if (options.size > 6) {
                         IconButton(
                             onClick = { useGrid = !useGrid },
@@ -1462,7 +1674,9 @@ private fun CascadePickerSheet(
                                 else -> null
                             }
                         } else null
+                        val customMeta = optionMeta[option]
                         val metaText = when {
+                            !customMeta.isNullOrBlank() -> customMeta
                             isGroup && infoType.isNotBlank() -> "$infoType · ${groupByName[option]?.all?.size ?: 0}项"
                             infoType.isNotBlank() && capTag != null -> "$infoType · $capTag"
                             infoType.isNotBlank() -> infoType
@@ -1687,6 +1901,15 @@ private fun CascadePickerSheet(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
+                                    val customMeta = optionMeta[option]
+                                    if (!customMeta.isNullOrBlank()) {
+                                        Text(
+                                            text = customMeta,
+                                            style = MaterialTheme.typography.labelSmall.tabular(),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1
+                                        )
+                                    }
                                     if (delay != null) {
                                         SoftDelayPill(delayMs = delay)
                                     }
@@ -2168,11 +2391,15 @@ private fun ConnectivityTargetsDialog(
 @Composable
 private fun CompactSparklineCard(
     traffic: TrafficSample,
-    history: List<TrafficSample>
+    history: List<TrafficSample>,
+    trafficStats: TrafficStatsSnapshot,
+    onResetTrafficStats: () -> Unit
 ) {
     val isDark = LocalVergeDarkTheme.current
     val downloadColor = MaterialTheme.colorScheme.primary
     val uploadColor = MaterialTheme.colorScheme.secondary
+    var showDetailDialog by remember { mutableStateOf(false) }
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
@@ -2188,10 +2415,10 @@ private fun CompactSparklineCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "流量趋势",
+                        text = "流量统计",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -2210,11 +2437,32 @@ private fun CompactSparklineCard(
                         Text("上传", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                Text(
-                    text = "峰值 ${formatRate(max(traffic.downBytesPerSec, history.maxOfOrNull { it.downBytesPerSec } ?: 0L))}",
-                    style = MaterialTheme.typography.bodySmall.tabular(),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "峰值 ${formatRate(max(traffic.downBytesPerSec, history.maxOfOrNull { it.downBytesPerSec } ?: 0L))}",
+                        style = MaterialTheme.typography.bodySmall.tabular(),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { showDetailDialog = true },
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
+                        shadowElevation = 0.dp
+                    ) {
+                        Text(
+                            text = "明细",
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
             }
 
             Spacer(Modifier.height(10.dp))
@@ -2275,6 +2523,280 @@ private fun CompactSparklineCard(
                     style = Stroke(width = 2f, cap = StrokeCap.Round)
                 )
             }
+
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = MaterialTheme.colorScheme.outlineVariant
+            )
+            Spacer(Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { showDetailDialog = true }
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TrafficSummaryColumn(
+                    modifier = Modifier.weight(1f),
+                    label = "今日",
+                    value = formatBytes(trafficStats.todayTotal)
+                )
+                TrafficSummaryColumn(
+                    modifier = Modifier.weight(1f),
+                    label = "近7天",
+                    value = formatBytes(trafficStats.weekTotal)
+                )
+                TrafficSummaryColumn(
+                    modifier = Modifier.weight(1f),
+                    label = "本月",
+                    value = formatBytes(trafficStats.monthTotal)
+                )
+                TrafficSummaryColumn(
+                    modifier = Modifier.weight(1f),
+                    label = "累计",
+                    value = formatBytes(trafficStats.allTimeTotal)
+                )
+            }
+        }
+    }
+
+    if (showDetailDialog) {
+        TrafficStatsDetailDialog(
+            stats = trafficStats,
+            onReset = {
+                onResetTrafficStats()
+            },
+            onDismiss = { showDetailDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun TrafficSummaryColumn(
+    modifier: Modifier = Modifier,
+    label: String,
+    value: String
+) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall.tabular(),
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun TrafficStatsDetailDialog(
+    stats: TrafficStatsSnapshot,
+    onReset: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val isDark = LocalVergeDarkTheme.current
+    var confirmReset by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "流量统计明细",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TrafficDetailTile(
+                        modifier = Modifier.weight(1f),
+                        title = "今日",
+                        total = stats.todayTotal,
+                        down = stats.todayDown,
+                        up = stats.todayUp,
+                        isDark = isDark
+                    )
+                    TrafficDetailTile(
+                        modifier = Modifier.weight(1f),
+                        title = "近 7 天",
+                        total = stats.weekTotal,
+                        down = stats.weekDown,
+                        up = stats.weekUp,
+                        isDark = isDark
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TrafficDetailTile(
+                        modifier = Modifier.weight(1f),
+                        title = "本月",
+                        total = stats.monthTotal,
+                        down = stats.monthDown,
+                        up = stats.monthUp,
+                        isDark = isDark
+                    )
+                    TrafficDetailTile(
+                        modifier = Modifier.weight(1f),
+                        title = "总计",
+                        total = stats.allTimeTotal,
+                        down = stats.totalDown,
+                        up = stats.totalUp,
+                        isDark = isDark
+                    )
+                }
+
+                if (stats.recentDays.isNotEmpty()) {
+                    val maxDay = max(1L, stats.recentDays.maxOf { it.totalBytes })
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "近 7 天每日用量",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(104.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.Bottom
+                        ) {
+                            stats.recentDays.forEachIndexed { idx, day ->
+                                val ratio = (day.totalBytes.toFloat() / maxDay.toFloat()).coerceIn(0f, 1f)
+                                val isToday = idx == stats.recentDays.lastIndex
+                                val shortLabel = if (day.date.length >= 10) day.date.substring(5) else day.date
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Bottom
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(74.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(
+                                                MaterialTheme.colorScheme.surfaceVariant.copy(
+                                                    alpha = if (isDark) 0.35f else 0.55f
+                                                )
+                                            ),
+                                        contentAlignment = Alignment.BottomCenter
+                                    ) {
+                                        if (day.totalBytes > 0L) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height((ratio * 74f).coerceAtLeast(4f).dp)
+                                                    .clip(RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp))
+                                                    .background(
+                                                        if (isToday) MaterialTheme.colorScheme.primary
+                                                        else MaterialTheme.colorScheme.primary.copy(alpha = 0.58f)
+                                                    )
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = shortLabel,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp).tabular(),
+                                        color = if (isToday) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        fontWeight = if (isToday) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            if (confirmReset) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = {
+                            confirmReset = false
+                            onReset()
+                        }
+                    ) {
+                        Text("确认清零", color = MaterialTheme.colorScheme.error)
+                    }
+                    TextButton(onClick = { confirmReset = false }) {
+                        Text("取消")
+                    }
+                }
+            } else {
+                TextButton(onClick = { confirmReset = true }) {
+                    Text("清零统计", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭")
+            }
+        }
+    )
+}
+
+@Composable
+private fun TrafficDetailTile(
+    modifier: Modifier = Modifier,
+    title: String,
+    total: Long,
+    down: Long,
+    up: Long,
+    isDark: Boolean
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = if (isDark) Color(0xFF161E2E) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+        shadowElevation = 0.dp
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = formatBytes(total),
+                style = MaterialTheme.typography.bodyMedium.tabular(),
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1
+            )
+            Text(
+                text = "↓ ${formatBytes(down)} · ↑ ${formatBytes(up)}",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp).tabular(),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

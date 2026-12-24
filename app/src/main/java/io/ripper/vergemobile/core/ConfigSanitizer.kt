@@ -1,5 +1,6 @@
 package io.ripper.vergemobile.core
 
+import io.ripper.vergemobile.api.RulesSummary
 import org.yaml.snakeyaml.DumperOptions
 import org.yaml.snakeyaml.LoaderOptions
 import org.yaml.snakeyaml.Yaml
@@ -227,6 +228,60 @@ object ConfigSanitizer {
             emptyList()
         }
     }
+
+    fun extractRulesSummary(
+        rawYaml: String,
+        customRules: List<CustomRule> = emptyList()
+    ): RulesSummary {
+        val counts = linkedMapOf<String, Int>()
+        var matchProxy: String? = null
+        try {
+            val loaderOptions = LoaderOptions().apply {
+                maxAliasesForCollections = 128
+                isAllowDuplicateKeys = true
+            }
+            val loaded = Yaml(SafeConstructor(loaderOptions)).load<Any?>(rawYaml) as? Map<*, *>
+            val rules = loaded?.get("rules") as? List<*>
+            rules?.forEach { item ->
+                val raw = item?.toString()?.trim().orEmpty()
+                if (raw.isEmpty()) return@forEach
+                val parts = raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                val target = when {
+                    parts.size == 2 -> parts[1]
+                    parts.size >= 3 -> {
+                        val last = parts.last()
+                        if ((last.equals("no-resolve", ignoreCase = true) || last.equals("src", ignoreCase = true)) && parts.size >= 4) {
+                            parts[parts.size - 2]
+                        } else {
+                            parts[2]
+                        }
+                    }
+                    else -> ""
+                }
+                if (target.isNotEmpty()) {
+                    counts[target] = (counts[target] ?: 0) + 1
+                    if (parts.firstOrNull()?.equals("MATCH", ignoreCase = true) == true) {
+                        matchProxy = target
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        customRules.forEach { rule ->
+            if (rule.enabled) {
+                val target = rule.target.trim()
+                if (target.isNotEmpty()) {
+                    counts[target] = (counts[target] ?: 0) + 1
+                }
+            }
+        }
+        return RulesSummary(counts = counts, matchProxy = matchProxy)
+    }
+
+    fun extractRuleProxyCounts(
+        rawYaml: String,
+        customRules: List<CustomRule> = emptyList()
+    ): Map<String, Int> = extractRulesSummary(rawYaml, customRules).counts
 
     @Suppress("UNCHECKED_CAST")
     private fun deepCopyMutableMap(source: Map<String, Any?>): MutableMap<String, Any?> {

@@ -153,4 +153,42 @@ class ConfigSanitizerTest {
             ProfileRepository.normalizeImportUrl("https://gist.githubusercontent.com/alice/0123456789abcdef0123456789abcdef/raw/t8.yaml")
         )
     }
+
+    @Test
+    fun extractsRuleProxyCountsFromYamlAndCustomRules() {
+        val yaml = """
+            rules:
+              - DOMAIN-SUFFIX,google.com,Foreign
+              - DOMAIN-KEYWORD,openai,AI
+              - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+              - GEOIP,CN,DIRECT,src
+              - MATCH,Manual
+        """.trimIndent()
+        val customRules = listOf(
+            io.ripper.vergemobile.core.CustomRule(
+                id = "1",
+                type = "DOMAIN-SUFFIX",
+                payload = "example.com",
+                target = "Foreign",
+                enabled = true
+            ),
+            io.ripper.vergemobile.core.CustomRule(
+                id = "2",
+                type = "DOMAIN-SUFFIX",
+                payload = "disabled.com",
+                target = "AI",
+                enabled = false
+            )
+        )
+
+        val counts = ConfigSanitizer.extractRuleProxyCounts(yaml, customRules)
+        assertEquals(2, counts["Foreign"])
+        assertEquals(1, counts["AI"])
+        assertEquals(2, counts["DIRECT"])
+        assertEquals(1, counts["Manual"])
+
+        val summary = ConfigSanitizer.extractRulesSummary(yaml, customRules)
+        assertEquals("Manual", summary.matchProxy)
+        assertEquals(counts, summary.counts)
+    }
 }
